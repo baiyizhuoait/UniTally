@@ -236,7 +236,7 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
             <div className="p-3 rounded-xl bg-secondary/60 space-y-2">
               <div className="flex gap-2">
                 <button
-                  onClick={() => setCfg({ ...cfg, provider: 'vl_openai', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4v-flash' })}
+                  onClick={() => setCfg({ ...cfg, provider: 'vl_openai', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4.6v-flash' })}
                   className={`flex-1 py-1.5 rounded-lg text-xs font-medium ${cfg.provider === 'vl_openai' ? 'bg-primary text-primary-foreground' : 'bg-background text-muted-foreground'}`}
                 >
                   {tr.shotProviderVl}
@@ -258,7 +258,7 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
                 <input
                   value={cfg.apiKey}
                   onChange={e => setCfg({ ...cfg, apiKey: e.target.value })}
-                  placeholder="API Key（智谱开放平台，glm-4v-flash 免费）"
+                  placeholder="API Key（智谱开放平台，glm-4.6v-flash 免费）"
                   type="password"
                   className="w-full bg-background rounded-lg px-2.5 py-1.5 text-xs outline-none text-foreground"
                 />
@@ -267,7 +267,7 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
                 <input
                   value={cfg.model}
                   onChange={e => setCfg({ ...cfg, model: e.target.value })}
-                  placeholder="glm-4v-flash"
+                  placeholder="glm-4.6v-flash"
                   className="w-full bg-background rounded-lg px-2.5 py-1.5 text-xs outline-none text-foreground"
                 />
               )}
