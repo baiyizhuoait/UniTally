@@ -91,7 +91,9 @@ router.post('/send-verification-code', codeLimiter, async (req, res) => {
     db.verificationCodes[email] = { code, expiresAt };
     saveDb();
 
-    console.log(`[验证码] 邮箱: ${email}, 验证码: ${code}`);
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(`[验证码] 邮箱: ${email}, 验证码: ${code}`);
+    }
 
     try {
       await sendEmail({
@@ -153,6 +155,8 @@ router.post('/verify-code', codeLimiter, async (req, res) => {
     }
 
     delete db.verificationCodes[email];
+    // 必须落盘：否则重启后已消费的验证码会复活（内存态删除未持久化）
+    saveDb();
 
     res.json({ success: true, message: 'Verification successful' });
   } catch (error) {

@@ -1,11 +1,12 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // 仅后端 Admin SDK（服务端特权）读写；客户端无需直连，故一律拒绝。
     match /verificationCodes/{email} {
-      allow read, write: if true;
+      allow read, write: if false;
     }
     match /rateLimits/{email} {
-      allow read, write: if true;
+      allow read, write: if false;
     }
   }
 }

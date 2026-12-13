@@ -31,7 +31,13 @@ const createTransporter = () => {
 };
 
 exports.generateToken = (userId) => {
-  return jwt.sign({ id: userId }, process.env.JWT_SECRET || 'your-secret-key', {
+  // 不再回退到固定密钥：缺失时抛错，避免可预测签名密钥被用来伪造 token。
+  // 生产环境由 server.js 启动时强制校验；开发环境由 server.js 注入随机临时密钥。
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    throw new Error('JWT_SECRET is not configured');
+  }
+  return jwt.sign({ id: userId }, secret, {
     expiresIn: process.env.JWT_EXPIRES_IN || '7d'
   });
 };

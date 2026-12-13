@@ -6,6 +6,22 @@ const { loadDb } = require('./db');
 
 const app = express();
 
+// --- 启动守卫：JWT 密钥必须存在且足够强，否则拒绝启动（生产） ---
+const isProduction = process.env.NODE_ENV === 'production';
+const jwtSecret = process.env.JWT_SECRET || '';
+if (isProduction && jwtSecret.length < 32) {
+  console.error(
+    'FATAL: JWT_SECRET must be set to at least 32 characters in production. ' +
+    'Refusing to start (tokens would be forgeable). Set JWT_SECRET in .env.'
+  );
+  process.exit(1);
+}
+if (!jwtSecret) {
+  // 开发环境不再使用固定可预测密钥：每次启动生成随机密钥，重启后需重新登录。
+  process.env.JWT_SECRET = require('crypto').randomBytes(32).toString('hex');
+  console.warn('[DEV] JWT_SECRET not set — generated a random per-process secret. Tokens expire on restart.');
+}
+
 // --- CORS: dev origins by default; override via CORS_ORIGINS for deployment ---
 const defaultOrigins = [
   'http://localhost:8080',
@@ -21,7 +37,7 @@ app.use(cors({
   origin: allowedOrigins,
   credentials: true,
 }));
-app.use(express.json());
+app.use(express.json({ limit: '32kb' }));
 
 // --- Request logging (production: drop query strings to avoid leaking sensitive params) ---
 app.use((req, res, next) => {
