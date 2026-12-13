@@ -63,10 +63,10 @@ export default function EditWalletModal({ open, wallet, onClose }: Props) {
 
   if (!open || !wallet) return null;
 
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!name.trim()) return;
 
-    updateWallet({
+    if(!await updateWallet({
       ...wallet,
       name: name.trim(),
       currency,
@@ -78,7 +78,7 @@ export default function EditWalletModal({ open, wallet, onClose }: Props) {
       billingDay: type === 'credit' ? parseInt(billingDay) || 1 : undefined,
       dueDay: type === 'credit' ? parseInt(dueDay) || 1 : undefined,
       remindDays: type === 'credit' ? parseInt(remindDays) || 3 : undefined,
-    });
+    },wallet))return;
 
     onClose();
   };

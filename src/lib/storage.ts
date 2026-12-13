@@ -30,7 +30,7 @@ const USER_DATA_KEYS = {
   AI_SHOT_CONFIG: 'ai_shot_config',
 } as const;
 
-function getUserDataKey(userId: string, key: string): string {
+export function getUserDataKey(userId: string, key: string): string {
   return `mcb_${userId}_${key}`;
 }
 

@@ -38,7 +38,7 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
   const isMobile = useIsMobile();
-  const { user, logout, bookName, currencies, primaryCurrency, addCurrency, removeCurrency, setPrimaryCurrency, refreshRates, t, language, setLanguage, avatar, setAvatar, clearTransactions } = useApp();
+  const { user, snapshot, wallets, logout, bookName, currencies, primaryCurrency, addCurrency, removeCurrency, setPrimaryCurrency, refreshRates, t, language, setLanguage, avatar, setAvatar, clearTransactions } = useApp();
   const { isPremium, showUpgradeModal, plan } = useSubscription();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
@@ -49,7 +49,7 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
   const ignoredPastes = useRef<Set<string>>(new Set());
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [notificationOpen, setNotificationOpen] = useState(false);
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [clearTarget, setClearTarget] = useState<typeof snapshot>();
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const [currencyPicker, setCurrencyPicker] = useState<CurrencyPickerTarget>(null);
   const [currencySearch, setCurrencySearch] = useState('');
@@ -66,8 +66,8 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
     return email.charAt(0).toUpperCase();
   };
 
-  const handleDeleteAllData = () => {
-    clearTransactions();
+  const handleDeleteAllData = async () => {
+    if (!clearTarget || !await clearTransactions(clearTarget)) return;
     setUserMenuOpen(false);
     toast.success(language === 'zh' ? '所有交易记录已删除' : 'All transactions deleted');
   };
@@ -272,8 +272,8 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
                     </button>
                     {index > 0 && currencies.length > 2 && (
                       <button
-                        onClick={() => {
-                          if (removeCurrency(code)) {
+                        onClick={async () => {
+                          if (await removeCurrency(code)) {
                             toast.success(language === 'zh' ? `已移除 ${code}` : `Removed ${code}`);
                           }
                         }}
@@ -336,7 +336,7 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
 
           <div className="flex gap-3">
             <button
-              onClick={() => setShowDeleteConfirm(true)}
+              onClick={() => setClearTarget(snapshot)}
               className="flex-1 flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl text-sm text-expense bg-expense/10 hover:bg-expense/20 transition-colors"
             >
               <Trash2 className="w-4 h-4" />
@@ -368,13 +368,13 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
     const isPrimaryMode = currencyPicker === 'primary';
     const isOtherMode = currencyPicker === 'other';
 
-    const handleSelectCurrency = (code: string) => {
+    const handleSelectCurrency = async (code: string) => {
       if (isAddMode) {
         if (currencies.includes(code)) {
           toast.error(language === 'zh' ? '该货币已存在' : 'Currency already exists');
           return;
         }
-        addCurrency(code);
+        if(!await addCurrency(code))return;
         toast.success(language === 'zh' ? `已添加 ${code}` : `Added ${code}`);
         setCurrencyPicker(null);
         return;
@@ -385,8 +385,8 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
           setCurrencyPicker(null);
           return;
         }
-        setPrimaryCurrency(code);
-        refreshRates();
+        if(!await setPrimaryCurrency(code))return;
+
         setCurrencyPicker(null);
         return;
       }
@@ -397,9 +397,9 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
           return;
         }
         if (!currencies.includes(code)) {
-          addCurrency(code);
+          if(!await addCurrency(code))return;
         }
-        refreshRates();
+
         setCurrencyPicker(null);
         return;
       }
@@ -481,8 +481,8 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
 
   const ConfirmModals = () => (
     <>
-      {showDeleteConfirm && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center" onClick={() => setShowDeleteConfirm(false)}>
+      {clearTarget && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center" onClick={() => setClearTarget(undefined)}>
           <div className="fixed inset-0 bg-foreground/30 backdrop-blur-sm modal-overlay" />
           <div
             className="relative w-full max-w-sm glass-card rounded-3xl p-5 modal-content"
@@ -495,17 +495,17 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
               <h3 className="text-lg font-semibold text-foreground">{t.account.confirmDelete}</h3>
             </div>
             <p className="text-sm text-muted-foreground mb-5">
-              {t.account.confirmDeleteDesc}
+              {clearTarget.book.transactions.length} {language === 'zh' ? '笔交易。' : 'transactions. '}{t.account.confirmDeleteDesc}
             </p>
             <div className="flex gap-3">
               <button
-                onClick={() => setShowDeleteConfirm(false)}
+                onClick={() => setClearTarget(undefined)}
                 className="flex-1 px-4 py-2.5 rounded-xl text-sm font-medium bg-secondary text-foreground hover:bg-muted transition-colors"
               >
                 {t.account.cancel}
               </button>
               <button
-                onClick={() => { setShowDeleteConfirm(false); setUserMenuOpen(false); handleDeleteAllData(); }}
+                onClick={() => { setClearTarget(undefined); setUserMenuOpen(false); handleDeleteAllData(); }}
                 className="flex-1 px-4 py-2.5 rounded-xl text-sm font-medium bg-expense text-primary-foreground hover:bg-expense/90 transition-colors"
               >
                 {t.account.confirm}

@@ -116,6 +116,7 @@ export default function AiQuickInput({ open, onClose, onManual, onRejected, onPa
   useEffect(() => {
     if (!open || !user) return undefined;
     const seq = ++statusSeq.current;
+    if(loadAiParseMode(user.id)==='rule_only'){setStatus({kind:'rule'});return;}
     const config = loadAiConfig(user.id);
     const channel = resolveChannel(config);
     if (channel === 'byok_cloud') {

@@ -1,3 +1,6 @@
+import BookBackup from './BookBackup';
+import {fromCsv,toCsv} from '@/lib/transactionCsv';
+import {BookError,download} from '@/lib/ledger';
 import { useState, useMemo } from 'react';
 import { toLocalDateStr } from '@/lib/utils';
 import { useApp } from '@/contexts/AppContext';
@@ -12,7 +15,7 @@ function getDateFromDatetime(datetime: string): string {
 }
 
 export default function DataExportImport() {
-  const { transactions, wallets, platforms, categories, primaryCurrency, language, addTransaction, t } = useApp();
+  const { transactions, wallets, platforms, categories, primaryCurrency, language, addTransactions, snapshot, t } = useApp();
   const tr = translations[language];
 
   const [filterStartDate, setFilterStartDate] = useState('');
@@ -32,14 +35,13 @@ export default function DataExportImport() {
 
   const [importStatus, setImportStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [importMessage, setImportMessage] = useState('');
-  const [importCount, setImportCount] = useState(0);
 
   const filteredTransactions = useMemo(() => {
     return transactions.filter(tx => {
       const txDate = getDateFromDatetime(tx.datetime);
       if (filterStartDate && txDate < filterStartDate) return false;
       if (filterEndDate && txDate > filterEndDate) return false;
-      if (filterWallet !== 'all' && tx.walletId !== filterWallet) return false;
+      if (filterWallet !== 'all' && tx.walletId !== filterWallet && tx.toWalletId !== filterWallet) return false;
       if (filterPlatform !== 'all' && tx.platformId !== filterPlatform) return false;
       if (filterType !== 'all' && tx.type !== filterType) return false;
       return true;
@@ -53,180 +55,32 @@ export default function DataExportImport() {
     { id: 'transfer', name: language === 'zh' ? '转账' : 'Transfer' },
   ];
 
-  const exportToCSV = () => {
-    const headers = [
-      'datetime',
-      'type',
-      'amount',
-      'currency',
-      'category',
-      'walletId',
-      'walletName',
-      'platformId',
-      'platformName',
-      'note',
-      'location',
-      'latitude',
-      'longitude'
-    ];
-
-    const rows = filteredTransactions.map(tx => {
-      const wallet = wallets.find(w => w.id === tx.walletId);
-      const platform = platforms.find(p => p.id === tx.platformId);
-      const category = categories.find(c => c.id === tx.category);
-      
-      return [
-        tx.datetime,
-        tx.type,
-        tx.amount,
-        tx.currency,
-        category?.name || tx.category,
-        tx.walletId,
-        wallet?.name || '',
-        tx.platformId || '',
-        platform?.name || '',
-        tx.note || '',
-        tx.location || '',
-        tx.latitude || '',
-        tx.longitude || ''
-      ].map(field => {
-        const str = String(field);
-        if (str.includes(',') || str.includes('"') || str.includes('\n')) {
-          return `"${str.replace(/"/g, '""')}"`;
-        }
-        return str;
-      }).join(',');
-    });
-
-    const csvContent = [headers.join(','), ...rows].join('\n');
-    const BOM = '\uFEFF';
-    const blob = new Blob([BOM + csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    const dateRange = filterStartDate || filterEndDate 
-      ? `_${filterStartDate || 'start'}_to_${filterEndDate || 'end'}`
-      : '';
-    link.download = `transactions${dateRange}_${toLocalDateStr(new Date())}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
-
-  const handleFileImport = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      try {
-        const text = e.target?.result as string;
-        const lines = text.split('\n').filter(line => line.trim());
-        
-        if (lines.length < 2) {
-          setImportStatus('error');
-          setImportMessage(language === 'zh' ? '文件为空或格式错误' : 'File is empty or format error');
-          return;
-        }
-
-        const headerLine = lines[0];
-        const headers = headerLine.split(',').map(h => h.trim().replace(/^"|"$/g, ''));
-        
-        const datetimeIdx = headers.indexOf('datetime');
-        const typeIdx = headers.indexOf('type');
-        const amountIdx = headers.indexOf('amount');
-        const currencyIdx = headers.indexOf('currency');
-        const categoryIdx = headers.indexOf('category');
-        const walletIdIdx = headers.indexOf('walletId');
-        const platformIdIdx = headers.indexOf('platformId');
-        const noteIdx = headers.indexOf('note');
-        const locationIdx = headers.indexOf('location');
-        const latitudeIdx = headers.indexOf('latitude');
-        const longitudeIdx = headers.indexOf('longitude');
-
-        if (datetimeIdx === -1 || typeIdx === -1 || amountIdx === -1) {
-          setImportStatus('error');
-          setImportMessage(language === 'zh' ? '缺少必要字段' : 'Missing required fields');
-          return;
-        }
-
-        let importedCount = 0;
-        for (let i = 1; i < lines.length; i++) {
-          const line = lines[i].trim();
-          if (!line) continue;
-
-          const values: string[] = [];
-          let current = '';
-          let inQuotes = false;
-          
-          for (let j = 0; j < line.length; j++) {
-            const char = line[j];
-            if (char === '"') {
-              if (inQuotes && line[j + 1] === '"') {
-                current += '"';
-                j++;
-              } else {
-                inQuotes = !inQuotes;
-              }
-            } else if (char === ',' && !inQuotes) {
-              values.push(current);
-              current = '';
-            } else {
-              current += char;
-            }
-          }
-          values.push(current);
-
-          const type = values[typeIdx] as 'expense' | 'income' | 'transfer';
-          if (!['expense', 'income', 'transfer'].includes(type)) continue;
-
-          let categoryId = values[categoryIdx] || 'other';
-          const categoryObj = categories.find(c => c.id === categoryId || c.name === categoryId);
-          if (categoryObj) categoryId = categoryObj.id;
-
-          let walletId = values[walletIdIdx] || wallets[0]?.id || '';
-          if (!wallets.find(w => w.id === walletId)) {
-            walletId = wallets[0]?.id || '';
-          }
-
-          let platformId = values[platformIdIdx] || '';
-          if (platformId && !platforms.find(p => p.id === platformId)) {
-            platformId = '';
-          }
-
-          addTransaction({
-            datetime: values[datetimeIdx] || new Date().toISOString(),
-            type,
-            amount: parseFloat(values[amountIdx]) || 0,
-            currency: values[currencyIdx] || primaryCurrency,
-            category: categoryId,
-            walletId,
-            platformId,
-            note: values[noteIdx] || '',
-            location: values[locationIdx] || '',
-            latitude: values[latitudeIdx] ? parseFloat(values[latitudeIdx]) : undefined,
-            longitude: values[longitudeIdx] ? parseFloat(values[longitudeIdx]) : undefined,
-          });
-          importedCount++;
-        }
-
-        setImportCount(importedCount);
-        setImportStatus('success');
-        setImportMessage(language === 'zh' 
-          ? `成功导入 ${importedCount} 条记录` 
-          : `Successfully imported ${importedCount} records`);
-      } catch (error) {
-        setImportStatus('error');
-        setImportMessage(language === 'zh' ? '导入失败，请检查文件格式' : 'Import failed, please check file format');
-      }
-    };
-    reader.readAsText(file);
-    event.target.value = '';
+  const [busy,setBusy]=useState(false);
+  const exportToCSV=()=>download(toCsv(filteredTransactions,snapshot.book),'transactions-'+toLocalDateStr(new Date())+'.csv','text/csv;charset=utf-8;');
+  const handleFileImport=async(event:React.ChangeEvent<HTMLInputElement>)=>{
+    const file=event.target.files?.[0];event.target.value='';
+    if(!file||busy)return;
+    setBusy(true);setImportStatus('idle');
+    try{
+      const text=await new Promise<string>((resolve,reject)=>{
+        const reader=new FileReader();
+        reader.onload=()=>resolve(String(reader.result));
+        reader.onerror=()=>reject(reader.error);
+        reader.readAsText(file);
+      });
+      const rows=fromCsv(text,snapshot.book);
+      if(!await addTransactions(rows))throw new BookError('未导入，原账本未变更 / Import cancelled');
+      setImportStatus('success');
+      setImportMessage(language==='zh'?'成功导入 '+rows.length+' 条记录':'Imported '+rows.length+' records');
+    }catch(e){
+      setImportStatus('error');
+      setImportMessage(e instanceof BookError?e.message:'导入失败，原账本未变更 / Invalid CSV');
+    }finally{setBusy(false);}
   };
 
   return (
     <div className="space-y-6">
+      <BookBackup/>
       <div className="glass-card">
         <h3 className="text-lg font-semibold text-foreground mb-4 flex items-center gap-2">
           <Download className="w-5 h-5" />
@@ -304,7 +158,7 @@ export default function DataExportImport() {
           <div className="flex items-start gap-3">
             <FileText className="w-5 h-5 text-muted-foreground mt-0.5" />
             <div className="text-sm text-muted-foreground">
-              <p className="mb-2">{language === 'zh' ? '支持导入CSV格式文件，文件需包含以下字段：' : 'Supports CSV format files with the following fields:'}</p>
+              <p className="mb-2">{language === 'zh' ? '请使用本账本导出的 CSV。钱包 ID 必须匹配，转账须保留转出和转入两端的金额、币种和钱包 ID。' : 'Use an exported CSV with matching wallet IDs. Keep both amounts, currencies and wallet IDs for transfers.'}</p>
               <p className="text-xs font-mono bg-secondary rounded-lg p-2 overflow-x-auto">
                 datetime, type, amount, currency, category, walletId, platformId, note
               </p>
@@ -327,7 +181,7 @@ export default function DataExportImport() {
           </div>
           <input
             type="file"
-            accept=".csv"
+            accept=".csv" disabled={busy}
             onChange={handleFileImport}
             className="hidden"
           />

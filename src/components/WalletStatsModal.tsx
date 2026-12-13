@@ -1,3 +1,4 @@
+import {converted,displayMoney} from '@/lib/accounting';
 import { useState, useMemo } from 'react';
 import { useApp } from '@/contexts/AppContext';
 import { X } from 'lucide-react';
@@ -39,7 +40,7 @@ const COLORS = [
 ];
 
 export default function WalletStatsModal({ open, wallet, onClose }: Props) {
-  const { transactions, categories, language } = useApp();
+  const { transactions, categories, language,latestRate } = useApp();
   const t = translations[language];
   const [timeRange, setTimeRange] = useState<TimeRange>('month');
 
@@ -83,7 +84,7 @@ export default function WalletStatsModal({ open, wallet, onClose }: Props) {
       if (!stats[tx.category]) {
         stats[tx.category] = 0;
       }
-      stats[tx.category] += tx.amount;
+      stats[tx.category] += tx.walletAmount??converted(tx,wallet.currency);
     });
 
     return Object.entries(stats)
@@ -98,7 +99,7 @@ export default function WalletStatsModal({ open, wallet, onClose }: Props) {
         };
       })
       .sort((a, b) => b.amount - a.amount);
-  }, [filteredTransactions, categories]);
+  }, [filteredTransactions, categories,wallet,latestRate]);
 
   const totalExpense = categoryStats.reduce((sum, item) => sum + item.amount, 0);
 
@@ -152,7 +153,7 @@ export default function WalletStatsModal({ open, wallet, onClose }: Props) {
               {language === 'zh' ? '总支出' : 'Total Expense'}
             </div>
             <div className="text-2xl font-bold text-expense">
-              {getCurrencySymbol(wallet.currency)}{totalExpense.toFixed(2)}
+              {getCurrencySymbol(wallet.currency)}{displayMoney(totalExpense)}
             </div>
             {wallet.type === 'credit' && (
               <div className="mt-3 flex justify-center gap-4 text-xs text-muted-foreground">
@@ -172,7 +173,7 @@ export default function WalletStatsModal({ open, wallet, onClose }: Props) {
             )}
           </div>
 
-          {categoryStats.length > 0 ? (
+          {!Number.isFinite(totalExpense)? <p>缺少汇率 / Missing rate</p> : categoryStats.length > 0 ? (
             <>
               <div className="h-48 mb-4">
                 <ResponsiveContainer width="100%" height="100%">
@@ -221,7 +222,7 @@ export default function WalletStatsModal({ open, wallet, onClose }: Props) {
                         <div className="flex items-center justify-between">
                           <span className="text-sm font-medium text-foreground truncate">{item.name}</span>
                           <span className="text-sm font-semibold text-foreground">
-                            {getCurrencySymbol(wallet.currency)}{item.amount.toFixed(2)}
+                            {getCurrencySymbol(wallet.currency)}{displayMoney(item.amount)}
                           </span>
                         </div>
                         <div className="flex items-center gap-2 mt-1">

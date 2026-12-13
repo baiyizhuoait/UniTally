@@ -10,6 +10,7 @@ import { getHistoricalRate } from '@/lib/exchangeRates';
 import {
   callOpenAiCompatible,
   callOllama,
+  isQwen4,
   extractJson,
   resolveChannel,
   CATEGORY_KEYWORDS,
@@ -118,7 +119,7 @@ function effectiveDays(month: string, now: Date): number {
 function toPrimary(t: Transaction, primaryCurrency: string): number {
   if (t.currency === primaryCurrency) return t.amount;
   const rate = getHistoricalRate(t.currency, primaryCurrency, t.datetime.slice(0, 10));
-  return t.amount * (Number.isFinite(rate) && rate > 0 ? rate : 1);
+  return t.amount * rate;
 }
 
 // ---------- 聚合（程序的活，模型只读） ----------
@@ -399,10 +400,11 @@ function insightChannel(config: AiConfig | null): 'local_ollama' | 'byok_cloud' 
 
 // ---------- 同月缓存（指纹校验，账单变动自动失效） ----------
 
-export function insightFingerprint(transactions: Transaction[], month: string): string {
-  const inMonth = transactions.filter(t => monthOf(t.datetime) === month);
-  const total = inMonth.reduce((s, t) => s + t.amount, 0);
-  return `${month}:${inMonth.length}:${r2(total)}`;
+export function insightFingerprint(transactions:Transaction[],month:string,currency='CNY'){
+  const payload=JSON.stringify(buildMonthlyPayload(transactions,{month,primaryCurrency:currency}));
+  let hash=2166136261;
+  for(let i=0;i<payload.length;i++)hash=Math.imul(hash^payload.charCodeAt(i),16777619);
+  return month+':'+currency+':'+hash.toString(36);
 }
 
 interface InsightCacheShape {
@@ -455,11 +457,11 @@ export async function generateMonthlySummary(
     if (channel === 'local_ollama') {
       const prompt = buildInsightLitePrompt(payload);
       try {
-        raw = await callOllama(cfg, prompt, OLLAMA_NUM_CTX_DEFAULT, TIMEOUT_LOCAL_MS, opts.signal);
+        raw = await callOllama(cfg, prompt, OLLAMA_NUM_CTX_DEFAULT, TIMEOUT_LOCAL_MS, opts.signal, 'summary');
       } catch (err) {
         // 双协议兼容（与 aiParse 同策略）：非 Ollama 本地服务无 /api/chat → 400/404/405/422 改走 OpenAI 兼容端点
         const msg = err instanceof Error ? err.message : String(err);
-        if (!/^Ollama HTTP (400|404|405|422)\b/.test(msg)) throw err;
+        if (isQwen4(cfg.model) || !/^Ollama HTTP (400|404|405|422)\b/.test(msg)) throw err;
         raw = await callOpenAiCompatible(cfg, '', prompt, TIMEOUT_LOCAL_MS, opts.signal);
       }
     } else {
@@ -511,7 +513,7 @@ export async function answerQuestion(
       } catch (err) {
         // 双协议兼容（与 aiParse 同策略）：非 Ollama 本地服务无 /api/chat → 400/404/405/422 改走 OpenAI 兼容端点
         const msg = err instanceof Error ? err.message : String(err);
-        if (!/^Ollama HTTP (400|404|405|422)\b/.test(msg)) throw err;
+        if (isQwen4(cfg.model) || !/^Ollama HTTP (400|404|405|422)\b/.test(msg)) throw err;
         raw = await callOpenAiCompatible(cfg, '', prompt, TIMEOUT_LOCAL_MS, opts.signal);
       }
     } else {

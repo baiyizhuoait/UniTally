@@ -105,15 +105,15 @@ describe('filterValidTxs', () => {
 describe('配置读写', () => {
   beforeEach(() => localStorage.clear());
 
-  it('未配置时返回默认（GLM-4V-Flash）', () => {
+  it('未配置时返回默认（GLM-4.6V-Flash）', () => {
     expect(loadScreenshotConfig('u1')).toEqual(DEFAULT_SCREENSHOT_CONFIG);
   });
 
-  it('部分配置与默认合并', () => {
+  it('缺少原服务地址的密钥不能自动发到默认服务', () => {
     localStorage.setItem('mcb_u1_ai_shot_config', JSON.stringify({ apiKey: 'sk-test', model: 'glm-4.5v' }));
     const cfg = loadScreenshotConfig('u1');
     expect(cfg.apiKey).toBe('sk-test');
     expect(cfg.model).toBe('glm-4.5v');
-    expect(cfg.baseUrl).toBe(DEFAULT_SCREENSHOT_CONFIG.baseUrl);
+    expect(cfg.baseUrl).toBe('');
   });
 });

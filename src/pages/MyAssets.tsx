@@ -1,3 +1,4 @@
+import {walletBalance,valuation,displayMoney} from '@/lib/accounting';
 import { useState } from 'react';
 import { useApp } from '@/contexts/AppContext';
 import { getCurrencySymbol, getCurrencyPrimaryColor, SUPPORTED_CURRENCIES } from '@/lib/currencies';
@@ -67,64 +68,10 @@ export default function MyAssets() {
   const [editingWallet, setEditingWallet] = useState<WalletType | null>(null);
   const [statsWallet, setStatsWallet] = useState<WalletType | null>(null);
 
-  // 交易金额按钱包币种折算（复用页面级 latestRate 汇率）
-  const convertTxAmount = (amount: number, txCurrency: string, walletCurrency: string) => {
-    if (txCurrency === walletCurrency) return amount;
-    const rate = txCurrency === primaryCurrency
-      ? (walletCurrency === secondaryCurrency ? latestRate : 1 / latestRate)
-      : (walletCurrency === primaryCurrency ? 1 / latestRate : latestRate);
-    return amount * rate;
-  };
-
-  const getWalletBalance = (walletId: string, walletCurrency: string, initialBalance: number) => {
-    // 转账两端都要参与余额：转出端（t.walletId 恒等于 fromWalletId）与转入端
-    // （旧版只匹配 t.walletId，转入账户永远匹配不上 → 净资产算错）
-    const walletTxs = transactions.filter(t =>
-      t.walletId === walletId ||
-      (t.type === 'transfer' && (t.fromWalletId === walletId || t.toWalletId === walletId))
-    );
-    let balance = initialBalance;
-    for (const t of walletTxs) {
-      if (t.type === 'transfer') {
-        if (t.fromWalletId === walletId) {
-          balance -= convertTxAmount(t.fromAmount ?? t.amount, t.fromCurrency ?? t.currency, walletCurrency);
-        } else if (t.toWalletId === walletId) {
-          balance += convertTxAmount(t.toAmount ?? t.amount, t.toCurrency ?? t.currency, walletCurrency);
-        }
-        continue;
-      }
-      const amount = convertTxAmount(t.amount, t.currency, walletCurrency);
-      if (t.type === 'income') balance += amount;
-      else balance -= amount;
-    }
-    return balance;
-  };
-
-  const getAvailableCredit = (wallet: WalletType) => {
-    if (wallet.type !== 'credit' || wallet.creditLimit === undefined) return 0;
-    const currentBalance = getWalletBalance(wallet.id, wallet.currency, wallet.balance);
-    return wallet.creditLimit + currentBalance;
-  };
-
-  const convertToDisplay = (amount: number, fromCurrency: string) => {
-    if (fromCurrency === displayCurrency) return amount;
-    if (fromCurrency === primaryCurrency && displayCurrency === secondaryCurrency) return amount * latestRate;
-    if (fromCurrency === secondaryCurrency && displayCurrency === primaryCurrency) return amount / latestRate;
-    return amount;
-  };
-
-  const totalAssets = wallets.reduce((sum, w) => {
-    if (w.type === 'credit') return sum;
-    const balance = getWalletBalance(w.id, w.currency, w.balance);
-    return sum + convertToDisplay(balance, w.currency);
-  }, 0);
-
-  const totalCreditUsed = wallets
-    .filter(w => w.type === 'credit')
-    .reduce((sum, w) => {
-      const balance = getWalletBalance(w.id, w.currency, w.balance);
-      return sum + convertToDisplay(balance, w.currency);
-    }, 0);
+  const balances=new Map(wallets.map(w=>[w.id,walletBalance(w,transactions)]));
+  const asDisplay=(w:WalletType)=>valuation(balances.get(w.id),w.currency,displayCurrency);
+  const totalAssets=wallets.reduce((sum,w)=>sum+asDisplay(w),0);
+  const totalCreditUsed=wallets.filter(w=>w.type==='credit').reduce((sum,w)=>sum+Math.min(0,asDisplay(w)),0);
 
   const sortedWallets = [...wallets].sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
 
@@ -143,14 +90,14 @@ export default function MyAssets() {
     reorderWallets(arr.map((w, i) => ({ ...w, sortOrder: i })));
   };
 
-  const handleCreateWallet = () => {
+  const handleCreateWallet = async () => {
     if (!newWallet.name.trim()) return;
     
     const isCash = newWallet.type === 'cash';
     const currencyInfo = SUPPORTED_CURRENCIES.find(c => c.code === newWallet.currency);
     const autoColor = isCash ? getCurrencyPrimaryColor(newWallet.currency) : newWallet.color;
     
-    addWallet({
+    if(!await addWallet({
       name: newWallet.name.trim(),
       currency: newWallet.currency,
       color: newWallet.iconId ? '#3b82f6' : autoColor,
@@ -165,7 +112,7 @@ export default function MyAssets() {
       dueDay: newWallet.type === 'credit' ? parseInt(newWallet.dueDay) || 1 : undefined,
       remindDays: newWallet.type === 'credit' ? parseInt(newWallet.remindDays) || 3 : undefined,
       isDefault: false,
-    });
+    }))return;
     setNewWallet({
       name: '',
       currency: primaryCurrency,
@@ -234,10 +181,10 @@ export default function MyAssets() {
   };
 
   const renderWalletCard = (w: WalletType, idx: number, globalIdx: number) => {
-    const balance = getWalletBalance(w.id, w.currency, w.balance);
+    const balance = balances.get(w.id);
     const walletIcon = w.iconId ? getWalletIconById(w.iconId) : null;
     const isCredit = w.type === 'credit';
-    const availableCredit = isCredit ? getAvailableCredit(w) : 0;
+    const availableCredit = isCredit ? (w.creditLimit??0)+balance : 0;
     
     return (
       <div
@@ -271,7 +218,7 @@ export default function MyAssets() {
               {isCredit ? (
                 <>
                   <div className="text-lg font-bold text-foreground">
-                    {getCurrencySymbol(w.currency)}{availableCredit.toFixed(2)}
+                    {getCurrencySymbol(w.currency)}{displayMoney(availableCredit)}
                   </div>
                   <div className="text-xs text-muted-foreground">
                     {language === 'zh' ? '可用额度' : 'Available'}
@@ -290,7 +237,7 @@ export default function MyAssets() {
               ) : (
                 <>
                   <div className="text-lg font-bold text-foreground">
-                    {getCurrencySymbol(w.currency)}{balance.toFixed(2)}
+                    {getCurrencySymbol(w.currency)}{displayMoney(balance)}
                   </div>
                   <div className="text-xs text-muted-foreground">{w.currency}</div>
                 </>
@@ -312,7 +259,7 @@ export default function MyAssets() {
                 <Pencil className="w-4 h-4" />
               </button>
               <button 
-                onClick={(e) => { e.stopPropagation(); deleteWallet(w.id); }} 
+                onClick={(e) => { e.stopPropagation(); if(window.confirm(language==='zh'?'确认删除钱包 '+w.name+'？':'Delete wallet '+w.name+'?'))void deleteWallet(w.id); }}
                 className="p-1.5 rounded-lg bg-expense/10 text-expense hover:bg-expense hover:text-primary-foreground transition-all ml-auto"
               >
                 <Trash2 className="w-4 h-4" />
@@ -354,11 +301,12 @@ export default function MyAssets() {
       <div className="gradient-primary rounded-3xl p-6 mb-6 accent-glow-lg">
         <div className="text-primary-foreground/70 text-sm mb-1">{t.assets.netAssets}</div>
         <div className="text-primary-foreground text-3xl font-bold mb-3">
-          {getCurrencySymbol(displayCurrency)}{totalAssets.toFixed(2)}
+          {getCurrencySymbol(displayCurrency)}{displayMoney(totalAssets)}
         </div>
-        {totalCreditUsed !== 0 && (
+        {!Number.isFinite(totalAssets)&&<p>{language==='zh'?'缺少汇率，暂不能合计':'Missing exchange rate'}</p>}
+        {totalCreditUsed < 0 && (
           <div className="text-primary-foreground/60 text-xs">
-            {language === 'zh' ? '信用卡欠款' : 'Credit Card Debt'}: {getCurrencySymbol(displayCurrency)}{Math.abs(totalCreditUsed).toFixed(2)}
+            {language === 'zh' ? '信用卡欠款' : 'Credit Card Debt'}: {getCurrencySymbol(displayCurrency)}{displayMoney(Math.abs(totalCreditUsed))}
           </div>
         )}
         <div className="flex gap-2 mt-3">
@@ -408,7 +356,7 @@ export default function MyAssets() {
                 balance: '',
                 iconId: undefined,
                 type: 'cash',
-                creditLimit: '',
+                creditLimit: '',billingDay:'1',dueDay:'1',remindDays:'3',
               });
               setShowCreate(true);
             }}

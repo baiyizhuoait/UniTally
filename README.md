@@ -8,6 +8,14 @@ UniTally helps you track income and expenses across different currencies with re
 >
 > 🤖 The AI accounting suite lives on the [`feature/ai-accounting`](https://github.com/baiyizhuoait-ui/UniTally/tree/feature/ai-accounting) branch. Design documents: [`docs/unitally-ai/`](docs/unitally-ai/).
 
+## Local ledger upgrade
+
+Close all older UniTally tabs and reopen the app with the same browser profile, protocol, host and port. The first successful load copies your legacy ledger into IndexedDB and leaves the original localStorage records in place. Older versions cannot see new entries. If recovery mode appears, export the raw records and keep the site data intact.
+
+Use **Settings → Data Management → Download backup** after migration and before large imports. The full JSON includes unencrypted transactions, notes, AI input attached to transactions, wallets, currencies, budgets, subscriptions and categories. It excludes provider settings and credentials. Keep a private copy outside the browser. CSV only transfers transactions and requires matching wallets. A restore replaces the whole book after confirmation. Only the most recent pre-clear or pre-restore snapshot is retained locally.
+
+Writes use [IndexedDB transactions](https://developer.mozilla.org/en-US/docs/Web/API/IDBDatabase/transaction) and notify other tabs using [BroadcastChannel](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API). [Persistent storage](https://developer.mozilla.org/en-US/docs/Web/API/Storage_API/Storage_quotas_and_eviction_criteria) reduces automatic eviction risk. Clearing site data also removes local recovery points. Historical charts use [Frankfurter](https://frankfurter.dev/docs/). For new cross-currency expenses and income the wallet amount is estimated from available cached rates at entry time and saved with the transaction.
+
 ## Features
 
 ### 🤖 AI Accounting Suite
@@ -15,8 +23,8 @@ UniTally helps you track income and expenses across different currencies with re
 - **One-line entry** — type "昨天在泰国花了500株" and get a structured transaction (date, amount, THB, category) prefilled for confirmation
 - **Two-stage parsing** — deterministic rule fast-path (regex + keyword categorization) handles the obvious cases with zero API cost; the LLM only sees ambiguous input
 - **Smart paste detection** — copy a bill from WeChat/Alipay anywhere and the app asks if you want to import it; silent while you're pasting into a form
-- **Bill screenshot recognition** — paste or upload a payment screenshot, a vision model (one-tap fill for free GLM-4V-Flash, or any OpenAI-compatible vision endpoint) extracts every transaction; review with **inline editing** of type, merchant, datetime, amount, and category before importing
-- **Batch file import** — upload WeChat/Alipay CSV bills, auto-categorized with duplicate fingerprints (same day + amount + type)
+- **Bill screenshot recognition** — paste or upload a payment screenshot, a vision model (one-tap setup for GLM-4.6V-Flash, or any OpenAI-compatible vision endpoint) extracts every transaction; review with **inline editing** of type, merchant, datetime, amount, and category before importing
+- **Batch file import** — preview WeChat and Alipay spreadsheets or CSV files and password-protected TNG eWallet PDF statements locally. Review the funding account separately from the payment platform. Confirm internal transfers separately. Order IDs and fallback fingerprints help flag duplicates.
 - **AI insights** — spending statistics and summaries with a rule-based fallback when no model is configured
 - **Feedback loop** — your corrections are remembered and injected as few-shot examples, so parsing adapts to your habits
 - **Three modes, honest status line** — Rule mode (no AI) / Cloud (BYOK) / Local (Ollama, LM Studio, llama.cpp, vLLM — any OpenAI-compatible server); the status badge reflects *verified* connectivity (local servers are health-checked, offline models never show a fake "connected" state)
@@ -55,7 +63,7 @@ UniTally helps you track income and expenses across different currencies with re
 - **Exchange rate chart** with historical periods
 
 ### Data Management
-- Data **export** (JSON) and **import** (premium)
+- Full JSON ledger backup and restore, plus transaction CSV exchange
 - Email verification and password recovery (forgot / reset password)
 
 ### Customization
@@ -94,7 +102,7 @@ Screenshot recognition requires a **vision** model (text-only models like DeepSe
 | Transactions / month | 100 | Unlimited |
 | Budgets | 3 | Unlimited |
 | Subscription tracking | 3 | Unlimited |
-| Data management (export/import) | ✗ | ✓ |
+| Local JSON backup and restore | ✓ | ✓ |
 | Premium UI styles | ✗ | ✓ |
 
 Premium: **$2.99/month** · **$29.99/quarter** · **$35.99/lifetime**

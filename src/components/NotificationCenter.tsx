@@ -1,3 +1,5 @@
+import {budgetProgress} from '@/lib/accounting';
+import {getCurrencySymbol} from '@/lib/currencies';
 import { useState, useMemo, createContext, useContext, useCallback } from 'react';
 import { toLocalDateStr } from '@/lib/utils';
 import { useApp } from '@/contexts/AppContext';
@@ -23,7 +25,7 @@ export function useNotificationManager() {
 }
 
 export function NotificationProvider({ children }: { children: React.ReactNode }) {
-  const { budgets, subscriptions, transactions, language, wallets } = useApp();
+  const { budgets, subscriptions, transactions, language, wallets,primaryCurrency,latestRate } = useApp();
   const [readIds, setReadIds] = useState<Set<string>>(new Set());
   const [deletedIds, setDeletedIds] = useState<Set<string>>(new Set());
 
@@ -35,23 +37,15 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     budgets.forEach(budget => {
       if (!budget.notifyEnabled) return;
 
-      const budgetTransactions = transactions.filter(tx => {
-        if (tx.type !== 'expense') return false;
-        if (budget.category !== 'all_expenses' && tx.category !== budget.category) return false;
-        const txDate = tx.datetime.split('T')[0];
-        return txDate >= budget.startDate && txDate <= (budget.endDate || budget.startDate);
-      });
-
-      const totalSpent = budgetTransactions.reduce((sum, tx) => sum + tx.amount, 0);
-      
+      const {spent:totalSpent,currency}=budgetProgress(budget,transactions,primaryCurrency);
       if (totalSpent > budget.amount) {
         notifications.push({
           id: `budget_over_${budget.id}`,
           type: 'budget_over',
           title: language === 'zh' ? '预算超支提醒' : 'Budget Over Alert',
           message: language === 'zh' 
-            ? `预算「${budget.name}」已超支 ¥${(totalSpent - budget.amount).toFixed(2)}`
-            : `Budget "${budget.name}" is over by ¥${(totalSpent - budget.amount).toFixed(2)}`,
+            ? `预算「${budget.name}」已超支 ${getCurrencySymbol(currency)}${(totalSpent - budget.amount).toFixed(2)}`
+            : `Budget "${budget.name}" is over by ${getCurrencySymbol(currency)}${(totalSpent - budget.amount).toFixed(2)}`,
           relatedId: budget.id,
           createdAt: Date.now(),
           isRead: false,
@@ -136,7 +130,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     });
 
     return notifications;
-  }, [budgets, subscriptions, transactions, language, wallets]);
+  }, [budgets, subscriptions, transactions, language, wallets,primaryCurrency,latestRate]);
 
   const notifications = useMemo(() => {
     return generatedNotifications

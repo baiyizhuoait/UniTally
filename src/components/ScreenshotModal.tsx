@@ -1,3 +1,5 @@
+import {fingerprint} from '@/lib/billImport';
+import type { Draft } from '@/lib/ledger';
 // A6 · 截图记账 Modal（双轨）
 // 流程：选截图 → canvas 压缩 → parseScreenshot（VL 云端 / 自定义本地模型）→ 确认列表（可删行/改分类）→ 批量入账
 // 接口配置内嵌（存 localStorage），provider 可切 custom_local 预留自训模型接入
@@ -6,10 +8,11 @@ import { X, Camera, Loader2, Sparkles, Trash2, Settings2 } from 'lucide-react';
 import { useApp } from '@/contexts/AppContext';
 import { matchWalletByName, BUILTIN_CATEGORY_IDS } from '@/lib/aiParse';
 import { ruleCategorizeBill, loadCatCache, findCachedCategory, buildFingerprintSet } from '@/lib/billImport';
-import { testConnection } from '@/lib/aiConfig';
 import { toast } from 'sonner';
 import {
   DEFAULT_SCREENSHOT_CONFIG,
+  testVision,
+  isZhipuVision,
   loadScreenshotConfig,
   saveScreenshotConfig,
   compressImage,
@@ -33,9 +36,12 @@ interface Row {
 }
 
 export default function ScreenshotModal({ open, onClose }: Props): JSX.Element | null {
-  const { user, wallets, categories, platforms, primaryCurrency, transactions, addTransaction, t } = useApp();
+  const { user, wallets, categories, platforms, primaryCurrency, transactions, addTransactions, t, language } = useApp();
   const tr = t.ai;
 
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [importing,setImporting]=useState(false);
   const [parsing, setParsing] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [rows, setRows] = useState<Row[]>([]);
@@ -71,6 +77,7 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, parsing]);
 
+  useEffect(() => { setTestResult(null); }, [cfg]);
   if (!open || !user) return null;
   const categoryNames = new Map(categories.map(c => [c.id, c.name]));
 
@@ -86,11 +93,16 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
   };
 
   const handleParse = async () => {
-    if (!previewUrl || parsing) return;
+    if (!previewUrl || parsing || testing) return;
     // 必填守卫：默认不再预填供应商/模型，缺配置时展开面板并提示
-    if (cfg.provider === 'vl_openai' && (!cfg.baseUrl.trim() || !cfg.model.trim())) {
+    if (!cfg.baseUrl.trim() || (cfg.provider === 'vl_openai' && !cfg.model.trim())) {
       setShowCfg(true);
       toast.error(tr.missingFields);
+      return;
+    }
+    if (isZhipuVision(cfg) && !cfg.apiKey.trim()) {
+      setShowCfg(true);
+      toast.error(language === 'zh' ? '请先填写智谱 API Key' : 'Enter a Zhipu API key');
       return;
     }
     setParsing(true);
@@ -112,7 +124,7 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
       setRows(valid.map((tx, i) => {
         const rule = ruleCategorizeBill(tx.merchant, tx.note ?? '');
         const cached = rule.category ? null : findCachedCategory(cache, tx.merchant, tx.note ?? '');
-        const suspiciousDup = fp.has(`${tx.datetime.slice(0, 10)}|${tx.amount.toFixed(2)}|${tx.type}`);
+        const suspiciousDup=fp.has(fingerprint({...tx,currency:tx.currency??primaryCurrency}));
         return {
           id: `shot_${i + 1}`,
           tx,
@@ -132,18 +144,21 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
       toast.error(tr.missingFields);
       return;
     }
-    const result = await testConnection({
-      provider: 'openai_compatible',
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-      model: cfg.model,
-    });
-    if (result.ok) {
-      // 测试成功即固化配置：避免用户填完 Key 只点了测试、重开弹窗后 Key 丢失
-      saveScreenshotConfig(user.id, cfg);
-      toast.success(tr.testOk.replace('{ms}', String(result.latencyMs ?? 0)));
+    if(cfg.provider==='custom_local'){
+      saveScreenshotConfig(user.id,cfg);toast.success(tr.saved);return;
     }
-    else toast.error(tr.testFailGeneric.replace('{error}', result.error ?? ''));
+    if (testing || parsing) return;
+    setTesting(true);
+    setTestResult(null);
+    try {
+      await testVision(cfg);
+      saveScreenshotConfig(user.id, cfg);
+      setTestResult({ ok: true, text: language === 'zh' ? '已识别测试图片中的 26.37 元支出，配置已保存。' : 'Test expense of 26.37 recognized. Settings saved.' });
+    } catch (error) {
+      setTestResult({ ok: false, text: error instanceof Error ? error.message : tr.shotParseErr });
+    } finally {
+      setTesting(false);
+    }
   };
 
   const toggleRow = (id: string) => {
@@ -160,15 +175,26 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
 
   /** 行内编辑识别结果字段（商户/时间/金额/类型） */
   const updateRowTx = (id: string, patch: Partial<ScreenshotTx>) => {
-    setRows(prev => prev.map(r => (r.id === id ? { ...r, tx: { ...r.tx, ...patch } } : r)));
+    const fp=buildFingerprintSet(transactions);
+    setRows(prev=>prev.map(r=>{
+      if(r.id!==id)return r;
+      const tx={...r.tx,...patch};
+      const suspiciousDup=fp.has(fingerprint({...tx,currency:tx.currency??primaryCurrency}));
+      return {...r,tx,suspiciousDup,included:suspiciousDup&&!r.suspiciousDup?false:r.included};
+    }));
   };
 
-  const handleImport = () => {
+  const handleImport = async () => {
+    if(importing||parsing)return;
     const selected = rows.filter(r => r.included);
     if (selected.length === 0) return;
+    if(selected.some(r=>!Number.isFinite(r.tx.amount)||r.tx.amount<=0||!r.tx.datetime)){
+      toast.error('请补全金额和时间 / Invalid amount or date');return;
+    }
+    const batch:Draft[]=[];
     for (const row of selected) {
-      const wallet = matchWalletByName(row.tx.payMethod, wallets) ?? wallets[0];
-      addTransaction({
+      const wallet = matchWalletByName(row.tx.payMethod, wallets) ?? wallets.find(w=>w.currency===(row.tx.currency??primaryCurrency))??wallets[0];
+      batch.push({
         type: row.tx.type,
         amount: row.tx.amount,
         currency: row.tx.currency ?? primaryCurrency,
@@ -185,6 +211,8 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
         },
       });
     }
+    setImporting(true);
+    const ok=await addTransactions(batch);setImporting(false);if(!ok)return;
     toast.success(tr.shotImportDone.replace('{n}', String(selected.length)));
     setRows([]);
     setPreviewUrl(null);
@@ -233,16 +261,16 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
 
           {/* 接口配置（折叠） */}
           {showCfg && (
-            <div className="p-3 rounded-xl bg-secondary/60 space-y-2">
+            <fieldset disabled={testing || parsing} className="p-3 rounded-xl bg-secondary/60 space-y-2">
               <div className="flex gap-2">
                 <button
-                  onClick={() => setCfg({ ...cfg, provider: 'vl_openai', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4.6v-flash' })}
+                  onClick={() => setCfg({ ...DEFAULT_SCREENSHOT_CONFIG, apiKey: isZhipuVision(cfg) ? cfg.apiKey : '' })}
                   className={`flex-1 py-1.5 rounded-lg text-xs font-medium ${cfg.provider === 'vl_openai' ? 'bg-primary text-primary-foreground' : 'bg-background text-muted-foreground'}`}
                 >
                   {tr.shotProviderVl}
                 </button>
                 <button
-                  onClick={() => setCfg({ ...cfg, provider: 'custom_local' })}
+                  onClick={() => setCfg({ provider: 'custom_local',baseUrl:cfg.provider==='custom_local'?cfg.baseUrl:'',model:'',apiKey:'' })}
                   className={`flex-1 py-1.5 rounded-lg text-xs font-medium ${cfg.provider === 'custom_local' ? 'bg-primary text-primary-foreground' : 'bg-background text-muted-foreground'}`}
                 >
                   {tr.shotProviderCustom}
@@ -250,14 +278,14 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
               </div>
               <input
                 value={cfg.baseUrl}
-                onChange={e => setCfg({ ...cfg, baseUrl: e.target.value })}
+                onChange={e => setCfg({ ...cfg, baseUrl: e.target.value, apiKey: '' })}
                 placeholder={cfg.provider === 'vl_openai' ? 'https://open.bigmodel.cn/api/paas/v4' : 'http://localhost:8765'}
                 className="w-full bg-background rounded-lg px-2.5 py-1.5 text-xs outline-none text-foreground"
               />
               {cfg.provider === 'vl_openai' && (
                 <input
                   value={cfg.apiKey}
-                  onChange={e => setCfg({ ...cfg, apiKey: e.target.value })}
+                  onChange={e => setCfg({ ...cfg, apiKey: e.target.value.trim() })}
                   placeholder="API Key（智谱开放平台，glm-4.6v-flash 免费）"
                   type="password"
                   className="w-full bg-background rounded-lg px-2.5 py-1.5 text-xs outline-none text-foreground"
@@ -275,10 +303,12 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
                 onClick={() => void handleTestConn()}
                 className="w-full py-1.5 rounded-lg text-xs bg-background text-muted-foreground hover:text-foreground transition-colors"
               >
-                {tr.testConnection}
+                {cfg.provider === 'custom_local' ? tr.save : testing ? tr.testing :
+                  language === 'zh' ? '用模拟账单测试图片识别并保存' : 'Test with a sample receipt and save'}
               </button>
+              {testResult && <p role="status" className={testResult.ok ? 'text-xs text-income' : 'text-xs text-expense'}>{testResult.text}</p>}
               <p className="text-[10px] text-muted-foreground">{tr.shotPrivacyHint}</p>
-            </div>
+            </fieldset>
           )}
 
           {/* 选图 */}
@@ -375,7 +405,7 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
                     className="flex-shrink-0 max-w-[7.5rem] text-xs bg-secondary rounded-lg px-2 py-1.5 text-foreground outline-none"
                   >
                     <option value="">{categoryNames.get(row.category) || tr.billCatNone}</option>
-                    {categories.filter(c => BUILTIN_CATEGORY_IDS.includes(c.id)).map(c => (
+                    {categories.filter(c => BUILTIN_CATEGORY_IDS.some(id => id === c.id)).map(c => (
                       <option key={c.id} value={c.id}>{c.name}</option>
                     ))}
                   </select>
@@ -408,7 +438,7 @@ export default function ScreenshotModal({ open, onClose }: Props): JSX.Element |
         {rows.length > 0 && (
           <div className="p-4 border-t border-border/50">
             <button
-              onClick={handleImport}
+              onClick={handleImport} disabled={importing||parsing}
               className="w-full py-3 rounded-xl bg-primary text-primary-foreground text-sm font-semibold transition-opacity"
             >
               {tr.shotImport} ({rows.filter(r => r.included).length})

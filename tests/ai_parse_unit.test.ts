@@ -703,26 +703,13 @@ describe('mapAiPrefill', () => {
     expect(s.toAmount).toBe('2000');
   });
 
-  it('transfer 降级（to 匹配失败）→ 单钱包 + expense，transfer 维度默认初始化', () => {
-    const s = mapAiPrefill(
-      makePrefill({ type: 'transfer', amount: 2000, fromWalletName: '支付宝', toWalletName: '不存在的卡' }),
-      TEST_WALLETS, CURRENCIES, 'CNY'
-    );
-    expect(s.tab).toBe('expense');
-    expect(s.walletId).toBe('w5'); // from 匹配成功保留为单钱包
-    expect(s.amount).toBe('2000');
-    expect(s.fromWalletId).toBe('w1'); // wallets[0]
-    expect(s.toWalletId).toBe('w2');   // wallets[1]
-    expect(s.fromAmount).toBe('');
-    expect(s.toAmount).toBe('');
+  it('转账缺少目标钱包时保留转账意图和已知信息',()=>{
+    const s=mapAiPrefill(makePrefill({type:'transfer',amount:2000,fromWalletName:'支付宝',toWalletName:'不存在的卡'}),TEST_WALLETS,CURRENCIES,'CNY');
+    expect(s).toMatchObject({tab:'transfer',fromWalletId:'w5',fromAmount:'2000',toWalletId:'',toAmount:''});
   });
-
-  it('transfer 双匹配到同一钱包 → 降级', () => {
-    const s = mapAiPrefill(
-      makePrefill({ type: 'transfer', amount: 100, fromWalletName: '支付宝', toWalletName: '支付宝' }),
-      TEST_WALLETS, CURRENCIES, 'CNY'
-    );
-    expect(s.tab).toBe('expense');
+  it('转账两端匹配同一钱包时要求补全目标钱包',()=>{
+    const s=mapAiPrefill(makePrefill({type:'transfer',amount:100,fromWalletName:'支付宝',toWalletName:'支付宝'}),TEST_WALLETS,CURRENCIES,'CNY');
+    expect(s).toMatchObject({tab:'transfer',fromWalletId:'w5',toWalletId:''});
   });
 
   it('expense 预填：钱包映射 + transfer 维度默认初始化（不破坏既有路径）', () => {
@@ -750,12 +737,12 @@ describe('mapAiPrefill', () => {
     expect(s.walletId).toBe('w1');
   });
 
-  it('币种不在用户币种列表 → 回落 primaryCurrency', () => {
+  it('币种不在用户币种列表也保留原币', () => {
     const s = mapAiPrefill(
       makePrefill({ type: 'expense', amount: 500, currency: 'THB' }),
       TEST_WALLETS, CURRENCIES, 'CNY'
     );
-    expect(s.currency).toBe('CNY');
+    expect(s.currency).toBe('THB');
   });
 });
 

@@ -18,7 +18,7 @@ import UpgradeModal from "@/components/UpgradeModal";
 import NotFound from "./pages/NotFound";
 
 const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
-  const { isAuthenticated, authLoading, setupCompleted, setSetupCompleted, t } = useApp();
+  const { isAuthenticated, authLoading, setupCompleted, t } = useApp();
   
   if (authLoading) {
     return <div className="min-h-screen flex items-center justify-center bg-background text-foreground">{t.common.loading}</div>;
@@ -29,12 +29,7 @@ const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
   }
 
   if (!setupCompleted) {
-    return (
-      <SetupModal 
-        open={true} 
-        onComplete={() => setSetupCompleted(true)} 
-      />
-    );
+    return <SetupModal open />;
   }
   
   return children;

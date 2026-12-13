@@ -39,7 +39,7 @@ function formatDateTimeDisplay(datetime: string, language: string): string {
 }
 
 export default function AddTransactionModal({ open, onClose, editTransaction, prefill }: Props) {
-  const { user, wallets, categories, platforms, currencies, primaryCurrency, t, language, addTransaction, updateTransaction } = useApp();
+  const { user, wallets, categories, platforms, currencies:enabledCurrencies, primaryCurrency, t, language, addTransaction, updateTransaction } = useApp();
   const tr = translations[language];
 
   const [tab, setTab] = useState<'expense' | 'income' | 'transfer'>('expense');
@@ -67,9 +67,15 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
   // 预填包 ref：handleSubmit 时做 diff 反馈（渲染用 prop，提交用 ref）
   const prefillRef = useRef<AiPrefill | null>(null);
 
-  const otherCurrencies = currencies.slice(1);
+  const [saving,setSaving]=useState(false);
+  const currencies=enabledCurrencies.includes(currency)?enabledCurrencies:[...enabledCurrencies,currency];
+  const otherCurrencies=currencies.slice(1);
+  const initialized=useRef(false);
 
   useEffect(() => {
+    if(!open){initialized.current=false;return;}
+    if(initialized.current)return;
+    initialized.current=true;
     if (editTransaction) {
       prefillRef.current = null; // editTransaction 与 prefill 互斥
       if (editTransaction.type === 'transfer') {
@@ -93,7 +99,7 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
       prefillRef.current = prefill;
       // 纯映射（src/lib/aiPrefill.ts，QA 第 1 轮 Bug #1 修复）：
       // transfer 双钱包成功分支的 from/to/金额不再被末尾的默认初始化无条件覆盖
-      const s = mapAiPrefill(prefill, wallets, currencies, primaryCurrency);
+      const s = mapAiPrefill(prefill, wallets, enabledCurrencies, primaryCurrency);
       setTab(s.tab);
       setAmount(s.amount);
       setCurrency(s.currency);
@@ -123,7 +129,7 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
       setToAmount('');
     }
     setShowCurrencyPicker(false);
-  }, [editTransaction, prefill, open, primaryCurrency, wallets, platforms, currencies]);
+  }, [editTransaction, prefill, open, primaryCurrency, wallets, platforms, enabledCurrencies]);
 
   useEffect(() => {
     if (open && !editTransaction) {
@@ -142,33 +148,27 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
     setAmount(val);
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
+    if(saving)return;
     // 统一提交：prefill 存在（仅新建）时附加 source:'ai' + aiMeta，并按 diff 写反馈记录
-    const commit = (
-      data: Omit<Transaction, 'id' | 'createdAt'>,
-      submitted: { category: string; walletId: string; type: string }
-    ) => {
-      const p = prefillRef.current;
-      if (editTransaction) {
-        updateTransaction({ ...editTransaction, ...data });
-        return;
-      }
-      if (p) {
-        const fb = diffPrefill(p, submitted, wallets);
-        if (fb && user) addFeedback(user.id, fb);
-        addTransaction({
-          ...data,
-          source: 'ai',
-          aiMeta: { confidence: p.result.confidence, rawInput: p.rawInput, corrected: fb !== null },
-        });
-        return;
-      }
-      addTransaction(data);
+    const commit = async (data:Omit<Transaction,'id'|'createdAt'>,submitted:{category:string;walletId:string;type:string})=>{
+      setSaving(true);
+      try{
+        if(editTransaction){
+          return await updateTransaction({...editTransaction,fromWalletId:undefined,toWalletId:undefined,fromAmount:undefined,toAmount:undefined,fromCurrency:undefined,toCurrency:undefined,...data},editTransaction);
+        }
+        const p=prefillRef.current;
+        if(!p)return await addTransaction(data);
+        const fb=diffPrefill(p,submitted,wallets);
+        const ok=await addTransaction({...data,source:'ai',aiMeta:{confidence:p.result.confidence,rawInput:p.rawInput,corrected:!!fb}});
+        if(ok&&fb&&user)addFeedback(user.id,fb);
+        return ok;
+      }finally{setSaving(false);}
     };
 
     if (tab === 'transfer') {
-      const fromAmt = parseFloat(fromAmount);
-      const toAmt = parseFloat(toAmount);
+      const fromAmt = Number(fromAmount);
+      const toAmt = separateAmounts ? Number(toAmount) : fromAmt;
       if (!fromAmt || !toAmt || !fromWalletId || !toWalletId || fromWalletId === toWalletId) return;
 
       const fromWallet = wallets.find(w => w.id === fromWalletId);
@@ -179,7 +179,7 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
         amount: fromAmt,
         currency: fromWallet?.currency || primaryCurrency,
         walletId: fromWalletId,
-        platformId: platforms[0]?.id || '',
+        platformId: editTransaction?.type === 'transfer' ? editTransaction.platformId : platforms[0]?.id || '',
         category: 'transfer',
         datetime,
         note,
@@ -191,18 +191,18 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
         toCurrency: toWallet?.currency,
       };
 
-      commit(data, { category: 'transfer', walletId: fromWalletId, type: 'transfer' });
+      if(!await commit(data, { category: 'transfer', walletId: fromWalletId, type: 'transfer' }))return;
     } else {
-      const amt = parseFloat(amount);
+      const amt = Number(amount);
       if (!amt || amt < 0 || !walletId || !platformId || (tab === 'expense' && !category)) return;
 
       const data = {
         type: tab, amount: amt, currency, walletId, platformId,
-        category: tab === 'income' ? 'income' : category,
+        category: tab === 'income' ? (editTransaction?.type === 'income' ? editTransaction.category : 'income') : category,
         datetime, note,
       };
 
-      commit(data, { category: tab === 'income' ? 'income' : category, walletId, type: tab });
+      if(!await commit(data, { category: tab === 'income' ? (editTransaction?.type === 'income' ? editTransaction.category : 'income') : category, walletId, type: tab }))return;
     }
     onClose();
   };
@@ -275,7 +275,10 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
 
   const fromWallet = wallets.find(w => w.id === fromWalletId);
   const toWallet = wallets.find(w => w.id === toWalletId);
-  const isCrossCurrency = fromWallet && toWallet && fromWallet.currency !== toWallet.currency;
+  // A settled payment may have a different received amount even in the same currency.
+  const separateAmounts = (fromWallet && toWallet && fromWallet.currency !== toWallet.currency) ||
+    (editTransaction?.type === 'transfer' && editTransaction.fromWalletId === fromWalletId &&
+      editTransaction.toWalletId === toWalletId && editTransaction.fromAmount !== editTransaction.toAmount);
 
   // 低置信高亮（confidence < 0.7）：顶部黄条 + 可疑字段黄色 ring
   const activePrefill = !editTransaction ? prefill : null;
@@ -393,7 +396,7 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
         </div>
       </div>
 
-      {isCrossCurrency ? (
+      {separateAmounts ? (
         <div className="space-y-3 mb-4">
           <div>
             <label className="text-xs text-muted-foreground mb-1 block">
@@ -428,7 +431,7 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
             </div>
           </div>
           <div className="text-xs text-muted-foreground text-center">
-            {language === 'zh' ? '跨币种转账：请分别输入转出和到账金额' : 'Cross-currency: Enter amounts separately'}
+            {language === 'zh' ? '请分别输入转出和到账金额' : 'Enter the sent and received amounts separately'}
           </div>
         </div>
       ) : (
@@ -616,10 +619,11 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
             {tab !== 'transfer' && <CurrencySelector />}
           </div>
 
+          {tab!=='transfer'&&currency!==selectedWallet?.currency&&<p className="text-sm mb-2">{language==='zh'?'保留交易原币，按可用汇率折算并固定钱包金额':'Original currency retained. Wallet amount fixed at the available rate.'} ({currency} → {selectedWallet?.currency})</p>}
           {tab === 'transfer' ? renderTransferUI() : renderExpenseIncomeUI()}
 
           <button
-            onClick={handleSubmit}
+            onClick={handleSubmit} disabled={saving}
             className="w-full gradient-primary text-primary-foreground py-3.5 rounded-2xl font-semibold accent-glow transition-all duration-200 hover:opacity-90 mb-2"
           >
             {editTransaction ? t.transaction.save : t.transaction.add}
@@ -656,7 +660,7 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
       <OptionPicker
         open={showFromWalletPicker}
         value={fromWalletId}
-        onChange={setFromWalletId}
+        onChange={v=>{setFromWalletId(v);setToAmount('');}}
         onClose={() => setShowFromWalletPicker(false)}
         options={walletOptions}
         title={language === 'zh' ? '转出账户' : 'From Account'}
@@ -666,7 +670,7 @@ export default function AddTransactionModal({ open, onClose, editTransaction, pr
       <OptionPicker
         open={showToWalletPicker}
         value={toWalletId}
-        onChange={setToWalletId}
+        onChange={v=>{setToWalletId(v);setToAmount('');}}
         onClose={() => setShowToWalletPicker(false)}
         options={walletOptions}
         title={language === 'zh' ? '转入账户' : 'To Account'}

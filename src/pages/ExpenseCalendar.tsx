@@ -104,7 +104,7 @@ export default function ExpenseCalendar() {
   };
 
   const expenseTransactions = useMemo(() =>
-    transactions.filter(tx => tx.type === 'expense' && tx.category !== 'transfer' && tx.type !== 'transfer'),
+    transactions.filter(tx => tx.type === 'expense' && tx.category !== 'transfer'),
     [transactions]
   );
 
@@ -142,7 +142,7 @@ export default function ExpenseCalendar() {
       data.push({ day: d, amount: parseFloat(total.toFixed(2)), date: dateStr });
     }
     return data;
-  }, [expenseTransactions, daysInMonth, year, month, chartCurrency]);
+  }, [expenseTransactions, daysInMonth, year, month, chartCurrency,latestRate]);
 
   const selectedDayTxs = selectedDate
     ? expenseTransactions.filter(tx => getDateFromDatetime(tx.datetime) === selectedDate)
@@ -180,7 +180,7 @@ export default function ExpenseCalendar() {
     for (const tx of filtered) {
       let amount = tx.amount;
       if (tx.currency !== primaryCurrency) {
-        amount /= latestRate || 1;
+        amount *= getHistoricalRate(tx.currency,primaryCurrency,getDateFromDatetime(tx.datetime));
       }
       catTotals[tx.category] = (catTotals[tx.category] || 0) + amount;
     }
@@ -240,7 +240,7 @@ export default function ExpenseCalendar() {
           </button>
         </div>
 
-        {categoryPieData.length > 0 ? (
+        {categoryPieData.some(p=>!Number.isFinite(p.value))?<p>缺少汇率 / Missing rate</p>:categoryPieData.length > 0 ? (
           <>
             <ResponsiveContainer width="100%" height={240}>
               <PieChart>
@@ -279,7 +279,7 @@ export default function ExpenseCalendar() {
             </div>
           </>
         ) : (
-          <div className="text-center py-10 text-muted-foreground text-sm">{t.dashboard.noData}</div>
+          <div className="text-center py-10 text-muted-foreground text-sm">{t.common.noData}</div>
         )}
       </div>
 
@@ -344,7 +344,7 @@ export default function ExpenseCalendar() {
             <h3 className="text-sm font-semibold text-foreground">{t.calendar.monthlyStats}</h3>
             <CurrencySelector value={chartCurrency} onChange={setChartCurrency} />
           </div>
-          {barData.length > 0 ? (
+          {barData.some(p=>!Number.isFinite(p.amount))?<p>缺少汇率 / Missing rate</p>:barData.length > 0 ? (
             <ResponsiveContainer width="100%" height={220}>
               <BarChart data={barData}>
                 <XAxis dataKey="day" tick={{ fontSize: 10 }} stroke="hsl(var(--muted-foreground))" />
@@ -367,7 +367,7 @@ export default function ExpenseCalendar() {
         </div>
       ) : (
         <div className="space-y-4">
-          {pieData.length > 0 && (
+          {pieData.some(p=>!Number.isFinite(p.value))?<p>缺少汇率 / Missing rate</p>:pieData.length > 0 && (
             <div className="glass-card">
               <h3 className="text-sm font-semibold text-foreground mb-3">{selectedDate} {t.calendar.dailyComposition} ({chartCurrency})</h3>
               <ResponsiveContainer width="100%" height={200}>

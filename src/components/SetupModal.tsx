@@ -6,13 +6,13 @@ import AvatarCropper from './AvatarCropper';
 
 interface Props {
   open: boolean;
-  onComplete: () => void;
+
 }
 
 type CurrencyPickerTarget = 'primary' | 'secondary' | null;
 
-export default function SetupModal({ open, onComplete }: Props) {
-  const { t, language, setLanguage, setAvatar, setBookName, primaryCurrency, secondaryCurrency, setCurrencies, refreshRates, addWallet } = useApp();
+export default function SetupModal({ open }: Props) {
+  const { t, language, setLanguage, primaryCurrency, secondaryCurrency, finishSetup } = useApp();
   const [tempAvatar, setTempAvatar] = useState<string | null>(null);
   const [tempBookName, setTempBookName] = useState('');
   const [tempPrimaryCurrency, setTempPrimaryCurrency] = useState(primaryCurrency);
@@ -53,39 +53,30 @@ export default function SetupModal({ open, onComplete }: Props) {
     setTempAvatar(null);
   };
 
-  const handleComplete = () => {
-    if (tempAvatar) {
-      setAvatar(tempAvatar);
-    }
-    if (tempBookName.trim()) {
-      setBookName(tempBookName.trim());
-    }
-    setCurrencies([tempPrimaryCurrency, tempSecondaryCurrency]);
-    refreshRates();
-    
+  const handleComplete = async () => {
     const currenciesToCreate = [tempPrimaryCurrency];
     if (tempSecondaryCurrency && tempSecondaryCurrency !== tempPrimaryCurrency) {
       currenciesToCreate.push(tempSecondaryCurrency);
     }
     
-    currenciesToCreate.forEach((currencyCode, index) => {
+    const wallets=currenciesToCreate.map((currencyCode, index) => {
       const currencyInfo = SUPPORTED_CURRENCIES.find(c => c.code === currencyCode);
       const defaultColor = getCurrencyPrimaryColor(currencyCode);
       
-      addWallet({
+      return ({
         name: language === 'zh' ? `${currencyInfo?.nameZh || currencyCode}现金` : `${currencyInfo?.name || currencyCode} Cash`,
         color: defaultColor,
         icon: '💵',
         currency: currencyCode,
         balance: 0,
-        type: 'cash',
+        type: 'cash' as const,
         isDefault: index === 0,
         sortOrder: index,
         order: index,
       });
     });
     
-    onComplete();
+    await finishSetup(wallets,tempAvatar,tempBookName.trim());
   };
 
   const CurrencyPickerModal = () => {

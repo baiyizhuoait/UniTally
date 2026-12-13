@@ -15,6 +15,11 @@ export interface Transaction {
   toAmount?: number;
   fromCurrency?: string;
   toCurrency?: string;
+  importId?: string;
+  walletAmount?: number;
+  location?: string;
+  latitude?: number;
+  longitude?: number;
   source?: 'manual' | 'ai';
   aiMeta?: { confidence: number; rawInput: string; corrected: boolean };
 }
@@ -46,12 +51,14 @@ export interface Category {
 }
 
 export interface Platform {
+  icon?: string;
   id: string;
   name: string;
   color: string;
 }
 
 export interface Budget {
+  currency?: string;
   id: string;
   name: string;
   amount: number;

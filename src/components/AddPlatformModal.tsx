@@ -6,7 +6,7 @@ import ColorPicker from './ColorPicker';
 interface Props {
   open: boolean;
   onClose: () => void;
-  onAdd: (data: { name: string; color: string }) => void;
+  onAdd: (data: { name: string; color: string }) => Promise<boolean>;
 }
 
 export default function AddPlatformModal({ open, onClose, onAdd }: Props) {
@@ -16,9 +16,9 @@ export default function AddPlatformModal({ open, onClose, onAdd }: Props) {
 
   if (!open) return null;
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     if (!name.trim()) return;
-    onAdd({ name: name.trim(), color });
+    if(!await onAdd({ name: name.trim(), color }))return;
     setName('');
     setColor('#3b82f6');
   };

@@ -1,12 +1,13 @@
 // A5：AI 洞察卡片（月度总结 + 账本问答）
 // 数据流：transactions → buildMonthlyPayload（程序聚合）→ LLM 解读（BYOK/Ollama 直连）
 // 无 LLM / 失败 → 纯统计兜底；同月结果带指纹缓存，账单变动自动失效
-import { useState, useEffect, useCallback } from 'react';
+import {useRef, useState, useEffect } from 'react';
 import { useApp } from '@/contexts/AppContext';
 import { Sparkles, RefreshCw, Send, ThumbsUp, AlertTriangle, Lightbulb } from 'lucide-react';
 import { loadAiConfig, loadAiParseMode } from '@/lib/aiConfig';
 import { resolveChannel } from '@/lib/aiParse';
 import {
+  buildMonthlyPayload,
   generateMonthlySummary,
   answerQuestion,
   insightFingerprint,
@@ -24,6 +25,13 @@ function currentMonth(): string {
 export default function AiInsightCard() {
   const { transactions, primaryCurrency, user, t } = useApp();
   const month = currentMonth();
+  const fp=insightFingerprint(transactions,month,primaryCurrency);
+  const live=useRef(fp);
+  live.current=fp;
+  const currentConfig=()=>user&&loadAiParseMode(user.id)!=='rule_only'?loadAiConfig(user.id):null;
+  const stats=buildMonthlyPayload(transactions,{month,primaryCurrency});
+  const missing=!Number.isFinite(stats.totalExpense+stats.totalIncome+(stats.prevExpense??0));
+
   // 规则模式偏好 → config 传 null，洞察直接走纯统计兜底（不发 LLM 请求）
   const ruleOnly = user ? loadAiParseMode(user.id) === 'rule_only' : false;
   const config = user && !ruleOnly ? loadAiConfig(user.id) : null;
@@ -41,51 +49,50 @@ export default function AiInsightCard() {
   // 挂载/月份变化：尝试指纹缓存命中
   useEffect(() => {
     if (!user) return;
-    const fp = insightFingerprint(transactions, month);
-    const hit = loadInsightCache(user.id, month, fp);
-    if (hit) {
-      setResult(hit.result);
-      setSource(hit.source);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id, month]);
+    const hit=loadInsightCache(user.id,month,fp);
+    setResult(hit?.result??null);setSource(hit?.source??null);
+    setAnswer('');setAnswerSource(null);
+  },[user,month,fp]);
 
-  const handleGenerate = useCallback(async () => {
+  const handleGenerate = async () => {
     if (!user) return;
     setGenerating(true);
     try {
       const outcome = await generateMonthlySummary(transactions, {
-        config,
+        config:currentConfig(),
         primaryCurrency,
         month,
       });
+      if(fp!==live.current)return;
       setResult(outcome.result);
       setSource(outcome.source);
-      saveInsightCache(user.id, month, insightFingerprint(transactions, month), outcome.result, outcome.source);
+      saveInsightCache(user.id, month, fp, outcome.result, outcome.source);
     } finally {
       setGenerating(false);
     }
-  }, [user, transactions, config, primaryCurrency, month]);
+  };
 
-  const handleAsk = useCallback(async () => {
+  const handleAsk = async () => {
     const q = question.trim();
     if (!q) return;
     setAsking(true);
     try {
       const outcome = await answerQuestion(transactions, {
-        config,
+        config:currentConfig(),
         primaryCurrency,
         month,
         question: q,
       });
+      if(fp!==live.current)return;
       setAnswer(outcome.answer);
       setAnswerSource(outcome.source);
     } finally {
       setAsking(false);
     }
-  }, [transactions, config, primaryCurrency, month, question]);
+  };
 
   const ai = t.ai;
+  if(missing)return <p className="glass-card mb-6">汇率不完整，月报暂不可用 / Missing rates for this report</p>;
   const showCard = result !== null || hasLlm;
 
   if (!showCard) {
@@ -123,7 +130,8 @@ export default function AiInsightCard() {
             {ai.insightFallbackBadge}
           </span>
         )}
-        {source === 'llm' && (
+        {!result&&<button onClick={handleGenerate} disabled={generating} className="ml-auto text-primary text-sm">{ai.insightGenerate}</button>}
+        {result && (
           <button
             onClick={handleGenerate}
             disabled={generating}

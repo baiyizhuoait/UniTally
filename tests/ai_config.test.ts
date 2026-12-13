@@ -130,11 +130,11 @@ describe('per-provider 配置记忆', () => {
     expect(restored?.baseUrl).toBe('https://api.deepseek.com');
   });
 
-  it('clearAiConfig 只清 active 单份，per-provider 记忆保留（切回仍有底）', () => {
+  it('clearAiConfig 同时清除供应商配置', () => {
     saveAiConfig(UID, { provider: 'openai_compatible', baseUrl: 'https://api.deepseek.com', apiKey: 'sk-1', model: 'deepseek-chat' });
     clearAiConfig(UID);
     expect(loadAiConfig(UID)).toBeNull();
-    expect(loadAiConfigByProvider(UID, 'openai_compatible')?.apiKey).toBe('sk-1');
+    expect(loadAiConfigByProvider(UID, 'openai_compatible')).toBeNull();
   });
 });
 

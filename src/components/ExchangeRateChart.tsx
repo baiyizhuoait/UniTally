@@ -1,7 +1,7 @@
 import { useState, useMemo, useEffect } from 'react';
 import { toLocalDateStr } from '@/lib/utils';
 import { useApp } from '@/contexts/AppContext';
-import { getHistoricalRateForChart, getCachedHistoricalDates, fetchHistoricalRates, getLatestCachedRate } from '@/lib/exchangeRates';
+import { getHistoricalRateForChart, getCachedHistoricalDates, fetchHistoricalRates, fetchLatestRate, getLatestCachedRate } from '@/lib/exchangeRates';
 import { ArrowRightLeft, ChevronDown } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import { translations } from '@/lib/i18n';
@@ -26,7 +26,7 @@ export default function ExchangeRateChart({
   onFromChange,
   onToChange 
 }: Props) {
-  const { primaryCurrency, secondaryCurrency, latestRate, language, refreshRates } = useApp();
+  const { primaryCurrency, secondaryCurrency, language } = useApp();
   const t = translations[language];
   const [reversed, setReversed] = useState(false);
   const [period, setPeriod] = useState<Period>('1m');
@@ -56,14 +56,14 @@ export default function ExchangeRateChart({
     setLocalFromCurrency(code);
     setShowFromPicker(false);
     if (onFromChange) onFromChange(code);
-    refreshRates(code, localToCurrency);
+
   };
 
   const handleToChange = (code: string) => {
     setLocalToCurrency(code);
     setShowToPicker(false);
     if (onToChange) onToChange(code);
-    refreshRates(localFromCurrency, code);
+
   };
 
   const getPeriodDays = (p: Period): number => {
@@ -78,13 +78,18 @@ export default function ExchangeRateChart({
     }
   };
 
-  useEffect(() => {
-    const days = getPeriodDays(period);
+  const [latestRate,setRate]=useState(NaN);
+  const [version,bump]=useState(0);
+  useEffect(()=>{
+    let active=true;
+    setRate(getLatestCachedRate(localFromCurrency,localToCurrency));
     setIsLoading(true);
-    fetchHistoricalRates(localFromCurrency, localToCurrency, days).finally(() => {
-      setIsLoading(false);
+    void fetchLatestRate(localFromCurrency,localToCurrency).then(value=>{if(active)setRate(value);});
+    void fetchHistoricalRates(localFromCurrency,localToCurrency,getPeriodDays(period)).finally(()=>{
+      if(active){setIsLoading(false);bump(v=>v+1);}
     });
-  }, [period, localFromCurrency, localToCurrency]);
+    return ()=>{active=false;};
+  },[period,localFromCurrency,localToCurrency]);
 
   const chartData = useMemo(() => {
     const dates = getCachedHistoricalDates();
@@ -106,7 +111,7 @@ export default function ExchangeRateChart({
         return rate ? { date: d.slice(5), rate: parseFloat(rate.toFixed(4)) } : null;
       })
       .filter(Boolean) as { date: string; rate: number }[];
-  }, [period, reversed, localFromCurrency, localToCurrency]);
+  }, [period, reversed, localFromCurrency, localToCurrency,version]);
 
   const periods: { key: Period; label: string }[] = [
     { key: '5d', label: t.dashboard.periods['5d'] },
@@ -169,7 +174,7 @@ export default function ExchangeRateChart({
               <CurrencyPicker
                 isOpen={showFromPicker}
                 onClose={() => setShowFromPicker(false)}
-                onSelect={handleFromChange}
+                onSelect={reversed?handleToChange:handleFromChange}
                 selected={fromCur}
                 exclude={toCur}
               />
@@ -186,7 +191,7 @@ export default function ExchangeRateChart({
               <CurrencyPicker
                 isOpen={showToPicker}
                 onClose={() => setShowToPicker(false)}
-                onSelect={handleToChange}
+                onSelect={reversed?handleFromChange:handleToChange}
                 selected={toCur}
                 exclude={fromCur}
               />
@@ -198,7 +203,7 @@ export default function ExchangeRateChart({
               const displayValue = displayRate * 100;
               return (
                 <span className="text-xl font-bold text-foreground">
-                  100 {fromCur} = {displayValue.toFixed(2)} {toCur}
+                  100 {fromCur} = {(Number.isFinite(displayValue)?displayValue.toFixed(2):'—')} {toCur}
                 </span>
               );
             })()}
@@ -226,7 +231,7 @@ export default function ExchangeRateChart({
               <CurrencyPicker
                 isOpen={showFromPicker}
                 onClose={() => setShowFromPicker(false)}
-                onSelect={handleFromChange}
+                onSelect={reversed?handleToChange:handleFromChange}
                 selected={fromCur}
                 exclude={toCur}
               />
@@ -243,7 +248,7 @@ export default function ExchangeRateChart({
               <CurrencyPicker
                 isOpen={showToPicker}
                 onClose={() => setShowToPicker(false)}
-                onSelect={handleToChange}
+                onSelect={reversed?handleFromChange:handleToChange}
                 selected={toCur}
                 exclude={fromCur}
               />
@@ -256,8 +261,8 @@ export default function ExchangeRateChart({
               return (
                 <span className="text-lg font-bold text-foreground">
                   {language === 'zh' 
-                    ? `100 ${fromCur} = ${displayValue.toFixed(2)} ${toCur}`
-                    : `100 ${fromCur} = ${displayValue.toFixed(2)} ${toCur}`}
+                    ? `100 ${fromCur} = ${(Number.isFinite(displayValue)?displayValue.toFixed(2):'—')} ${toCur}`
+                    : `100 ${fromCur} = ${(Number.isFinite(displayValue)?displayValue.toFixed(2):'—')} ${toCur}`}
                 </span>
               );
             })()}

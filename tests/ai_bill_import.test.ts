@@ -192,17 +192,17 @@ describe('findCachedCategory', () => {
 describe('buildFingerprintSet / markDuplicates', () => {
   it('同日+同额+同类型 → 疑似重复', () => {
     const existing = [
-      { datetime: '2026-09-01T12:30', amount: 29.9, type: 'expense' },
-    ] as BillRow[] extends never ? never : any; // 简化：指纹只取 datetime/amount/type
-    const fp = buildFingerprintSet(existing as any);
-    expect(fp.has('2026-09-01|29.90|expense')).toBe(true);
+      { datetime: '2026-09-01T12:30', amount: 29.9, type: 'expense' as const, currency:'CNY' },
+    ];
+    const fp = buildFingerprintSet(existing);
+    expect(fp.has('2026-09-01|29.90|expense|CNY')).toBe(true);
 
     const row: BillRow = {
       id: 'br_1', datetime: '2026-09-01T12:30', type: 'expense', amount: 29.9,
       merchant: '瑞幸咖啡', item: '生椰拿铁', payMethod: '', txId: '', note: '',
       category: 'drink', confidence: 0.85, catSource: 'rule', source: 'wechat', suspiciousDup: false,
     };
-    const marked = markDuplicates([row], existing as any);
+    const marked = markDuplicates([row], existing);
     expect(marked[0].suspiciousDup).toBe(true);
   });
 });

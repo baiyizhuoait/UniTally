@@ -1,3 +1,5 @@
+import {budgetProgress, displayMoney} from '@/lib/accounting';
+import {addMonths,addDays,parseISO} from 'date-fns';
 import { useState } from 'react';
 import { toLocalDateStr } from '@/lib/utils';
 import { useApp } from '@/contexts/AppContext';
@@ -96,7 +98,7 @@ export default function BudgetCenter() {
     setStartDate(budget.startDate);
     setEndDate(budget.endDate || '');
     setNote(budget.note || '');
-    setBudgetCurrency(primaryCurrency);
+    setBudgetCurrency(budget.currency??primaryCurrency);
     setBudgetPeriod('1m');
     setBudgetNotifyEnabled(budget.notifyEnabled || false);
     setBudgetNotifyDays(budget.notifyDaysBefore || 3);
@@ -120,51 +122,51 @@ export default function BudgetCenter() {
     setShowAddSubscriptionModal(true);
   };
 
-  const handleAddBudget = () => {
+  const handleAddBudget = async () => {
     if (!name.trim() || !amount || !category || !startDate) return;
     
-    const calculatedEndDate = calculateEndDate(startDate, budgetPeriod);
+    const calculatedEndDate = endDate||calculateEndDate(startDate, budgetPeriod);
     
     if (editingBudget) {
-      updateBudget({
+      if(!await updateBudget({
         ...editingBudget,
         name: name.trim(),
-        amount: parseFloat(amount),
+        amount: Number(amount),currency:budgetCurrency,
         category,
         startDate,
         endDate: calculatedEndDate,
         note: note.trim(),
         notifyEnabled: budgetNotifyEnabled,
         notifyDaysBefore: budgetNotifyDays,
-      });
+      },editingBudget))return;
     } else {
-      addBudget({
+      if(!await addBudget({
         name: name.trim(),
-        amount: parseFloat(amount),
+        amount: Number(amount),currency:budgetCurrency,
         category,
         startDate,
         endDate: calculatedEndDate,
         note: note.trim(),
         notifyEnabled: budgetNotifyEnabled,
         notifyDaysBefore: budgetNotifyDays,
-      });
+      }))return;
     }
     
     resetBudgetForm();
     setShowAddBudgetModal(false);
   };
 
-  const handleAddSubscription = () => {
+  const handleAddSubscription = async () => {
     if (!subProvider.trim() || !subName.trim() || !subAmount || !subStartDate) return;
     
-    const calculatedEndDate = calculateEndDate(subStartDate, subPeriod);
+    const calculatedEndDate = subEndDate||calculateEndDate(subStartDate, subPeriod);
     
     if (editingSubscription) {
-      updateSubscription({
+      if(!await updateSubscription({
         ...editingSubscription,
         provider: subProvider.trim(),
         name: subName.trim(),
-        amount: parseFloat(subAmount),
+        amount: Number(subAmount),
         currency: subCurrency,
         icon: subIcon,
         iconColor: subIconColor,
@@ -173,12 +175,12 @@ export default function BudgetCenter() {
         note: subNote.trim(),
         notifyEnabled: subNotifyEnabled,
         notifyDaysBefore: subNotifyDays,
-      });
+      },editingSubscription))return;
     } else {
-      addSubscription({
+      if(!await addSubscription({
         provider: subProvider.trim(),
         name: subName.trim(),
-        amount: parseFloat(subAmount),
+        amount: Number(subAmount),
         currency: subCurrency,
         icon: subIcon,
         iconColor: subIconColor,
@@ -187,7 +189,7 @@ export default function BudgetCenter() {
         note: subNote.trim(),
         notifyEnabled: subNotifyEnabled,
         notifyDaysBefore: subNotifyDays,
-      });
+      }))return;
     }
     
     resetSubscriptionForm();
@@ -195,31 +197,8 @@ export default function BudgetCenter() {
   };
 
   const calculateEndDate = (start: string, period: Period): string => {
-    const startDate = new Date(start);
-    const endDate = new Date(startDate);
-    
-    switch (period) {
-      case '3d':
-        endDate.setDate(startDate.getDate() + 3);
-        break;
-      case '1w':
-        endDate.setDate(startDate.getDate() + 7);
-        break;
-      case '1m':
-        endDate.setMonth(startDate.getMonth() + 1);
-        break;
-      case '3m':
-        endDate.setMonth(startDate.getMonth() + 3);
-        break;
-      case '6m':
-        endDate.setMonth(startDate.getMonth() + 6);
-        break;
-      case '1y':
-        endDate.setFullYear(startDate.getFullYear() + 1);
-        break;
-    }
-    
-    return toLocalDateStr(endDate);
+    const d=parseISO(start);
+    return toLocalDateStr(period==='3d'||period==='1w'?addDays(d,period==='3d'?3:7):addMonths(d,{'1m':1,'3m':3,'6m':6,'1y':12}[period]));
   };
 
   const getPeriodDays = (period: Period): number => {
@@ -239,30 +218,6 @@ export default function BudgetCenter() {
       default:
         return 30;
     }
-  };
-
-  const getBudgetProgress = (budget: typeof budgets[0]) => {
-    const budgetTransactions = transactions.filter(tx => {
-      if (tx.type !== 'expense') return false;
-      if (budget.category !== 'all_expenses' && tx.category !== budget.category) return false;
-      const txDate = getDateFromDatetime(tx.datetime);
-      return txDate >= budget.startDate && txDate <= (budget.endDate || budget.startDate);
-    });
-
-    let totalSpent = 0;
-    for (const tx of budgetTransactions) {
-      if (tx.currency === budgetCurrency) {
-        totalSpent += tx.amount;
-      } else {
-        totalSpent += tx.amount * getHistoricalRate(tx.currency, budgetCurrency, getDateFromDatetime(tx.datetime));
-      }
-    }
-
-    return {
-      spent: totalSpent,
-      percentage: Math.min((totalSpent / budget.amount) * 100, 100),
-      isOverBudget: totalSpent > budget.amount,
-    };
   };
 
   const getSubscriptionStatus = (subscription: typeof subscriptions[0]) => {
@@ -369,7 +324,7 @@ export default function BudgetCenter() {
         <div className="space-y-4 mb-6">
           {budgets.map(budget => {
             const cat = categories.find(c => c.id === budget.category);
-            const progress = getBudgetProgress(budget);
+            const progress=budgetProgress(budget,transactions,primaryCurrency);
             const translatedName = budget.category === 'all_expenses' 
               ? (language === 'zh' ? '所有花费' : 'All Expenses')
               : (t.categories[budget.category as keyof typeof t.categories] || cat?.name || budget.category);
@@ -403,7 +358,7 @@ export default function BudgetCenter() {
                   <div className="flex justify-between text-sm mb-1">
                     <span className="text-muted-foreground">{t.dashboard.progress}</span>
                     <span className={progress.isOverBudget ? 'text-expense font-medium' : 'text-foreground font-medium'}>
-                      {progress.percentage.toFixed(0)}%
+                      {Number.isFinite(progress.spent)?progress.percentage.toFixed(0)+'%':'—'}
                     </span>
                   </div>
                   <div className="h-2 bg-secondary rounded-full overflow-hidden">
@@ -420,20 +375,20 @@ export default function BudgetCenter() {
                   <div>
                     <span className="text-muted-foreground">{t.dashboard.spent}: </span>
                     <span className="text-foreground font-medium">
-                      {getCurrencySymbol(budgetCurrency)}{progress.spent.toFixed(2)}
+                      {getCurrencySymbol(progress.currency)}{displayMoney(progress.spent)}
                     </span>
                   </div>
                   <div>
                     <span className="text-muted-foreground">{t.dashboard.remaining}: </span>
                     <span className={`font-medium ${progress.isOverBudget ? 'text-expense' : 'text-foreground'}`}>
-                      {getCurrencySymbol(budgetCurrency)}{Math.max(0, budget.amount - progress.spent).toFixed(2)}
+                      {getCurrencySymbol(progress.currency)}{displayMoney(Math.max(0,budget.amount-progress.spent))}
                     </span>
                   </div>
                 </div>
 
                 {progress.isOverBudget && (
                   <div className="mt-2 text-xs text-expense font-medium">
-                    {t.dashboard.overBudget}! {getCurrencySymbol(budgetCurrency)}{(progress.spent - budget.amount).toFixed(2)}
+                    {t.dashboard.overBudget}! {getCurrencySymbol(progress.currency)}{(progress.spent - budget.amount).toFixed(2)}
                   </div>
                 )}
 
@@ -624,7 +579,7 @@ export default function BudgetCenter() {
             </div>
 
             <div className="mb-4">
-              <label className="text-xs text-muted-foreground mb-2 block">{t.dashboard.subscription.period || '支付周期'}</label>
+              <label className="text-xs text-muted-foreground mb-2 block">{t.dashboard.period || '支付周期'}</label>
               <div className="flex flex-wrap gap-2">
                 {periodOptions.map(p => (
                   <button
@@ -794,7 +749,7 @@ export default function BudgetCenter() {
             </div>
 
             <div className="mb-4">
-              <label className="text-xs text-muted-foreground mb-2 block">{t.dashboard.subscription.period || '支付周期'}</label>
+              <label className="text-xs text-muted-foreground mb-2 block">{t.dashboard.period || '支付周期'}</label>
               <div className="flex flex-wrap gap-2">
                 {periodOptions.map(p => (
                   <button

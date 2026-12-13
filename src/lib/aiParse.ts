@@ -15,6 +15,8 @@ export const OLLAMA_NUM_CTX_DEFAULT = 4096;
 
 // 超时：本地 60s / 云端 20s / 代理 25s
 export const TIMEOUT_LOCAL_MS = 60000;
+export const isQwen4 = (model: string) => /^qwen4(?::|$)/i.test(model);
+export const localTimeout = (model: string, ms: number) => isQwen4(model) ? Math.max(150000, ms) : ms;
 export const TIMEOUT_CLOUD_MS = 20000;
 export const TIMEOUT_PROXY_MS = 25000;
 
@@ -211,6 +213,9 @@ const TIME_NOISE_RES = [
 export function extractAmount(text: string): number {
   if (!text) return 0;
 
+  // Only remove commas from a complete thousands group. Never accept half of a number.
+  text=text.replace(/\b\d{1,3}(?:,\d{3})+(?=\.\d+|[^\d,]|$)/g, n=>n.replace(/,/g,''));
+  if(/\d,\d|\d+\.\d+\.\d/.test(text))return 0;
   const symbol = text.match(AMOUNT_WITH_SYMBOL_RE);
   if (symbol) {
     const v = parseFloat(symbol[1]);
@@ -442,7 +447,7 @@ export function ruleQuickParse(
   if (currency) result.currency = currency;
 
   // 收入关键词
-  if (INCOME_WORDS.some(w => trimmed.includes(w))) {
+  if (INCOME_WORDS.some(w => trimmed.replace(/收款方|收款人|收款商户/g,'').includes(w))) {
     result.type = 'income';
     result.category = 'other';
     result.confidence = 0.9;
@@ -641,10 +646,12 @@ export async function callOllama(
   prompt: string,
   numCtx: number,
   timeoutMs: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  output: 'entry' | 'summary' | 'text' = 'text'
 ): Promise<string> {
   const base = cfg.baseUrl.replace(/\/+$/, '');
-  const { signal: merged, dispose } = withTimeout(timeoutMs, signal);
+  const qwen = isQwen4(cfg.model);
+  const { signal: merged, dispose } = withTimeout(localTimeout(cfg.model, timeoutMs), signal);
   try {
     const res = await fetch(`${base}/api/chat`, {
       method: 'POST',
@@ -654,7 +661,11 @@ export async function callOllama(
         messages: [{ role: 'user', content: prompt }],
         stream: false,
         think: false,
-        options: { num_ctx: numCtx },
+        ...(qwen && output !== 'text' ? { format: 'json' } : {}),
+        options: {
+          num_ctx: numCtx,
+          ...(qwen ? { temperature: 0.1, num_predict: output === 'entry' ? 384 : 1024 } : {}),
+        },
       }),
       signal: merged,
     });
@@ -663,6 +674,7 @@ export async function callOllama(
       throw new Error(`Ollama HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 120)}` : ''}`);
     }
     const data = await res.json();
+    if (data?.done_reason === 'length') throw new Error('Ollama response truncated');
     const content = data?.message?.content;
     if (typeof content !== 'string') throw new Error('Ollama response missing message.content');
     return content;
@@ -951,12 +963,12 @@ export async function parseTransaction(text: string, opts: ParseOptions): Promis
         const prompt = buildLitePrompt(text, fewShots, now, opts.primaryCurrency) + suffix;
         let raw: string;
         try {
-          raw = await callOllama(config, prompt, numCtx, TIMEOUT_LOCAL_MS, opts.signal);
+          raw = await callOllama(config, prompt, numCtx, TIMEOUT_LOCAL_MS, opts.signal, 'entry');
         } catch (err) {
           // 双协议兼容：LM Studio / llama.cpp / vLLM 等无 /api/chat 原生端点的本地服务，
           // 在 400/404/405/422 时改走 OpenAI 兼容 /v1/chat/completions（Ollama 本身也支持）
           const msg = err instanceof Error ? err.message : String(err);
-          if (!/^Ollama HTTP (400|404|405|422)\b/.test(msg)) throw err;
+          if (isQwen4(config.model) || !/^Ollama HTTP (400|404|405|422)\b/.test(msg)) throw err;
           raw = await callOpenAiCompatible(config, '', prompt, TIMEOUT_LOCAL_MS, opts.signal);
         }
         const parsed = extractJson<Record<string, unknown>>(raw);

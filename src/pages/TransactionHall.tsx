@@ -49,13 +49,13 @@ export default function TransactionHall() {
       return t.type === filter;
     })
     .filter(t => {
-      if (selectedCategoryId || selectedWalletId || selectedPlatformId) {
+      if (selectedCategoryId || selectedPlatformId) {
         return t.type !== 'transfer';
       }
       return true;
     })
     .filter(t => !selectedCategoryId || t.category === selectedCategoryId)
-    .filter(t => !selectedWalletId || t.walletId === selectedWalletId)
+    .filter(t => !selectedWalletId || t.walletId === selectedWalletId || (t.type === 'transfer' && t.toWalletId === selectedWalletId))
     .filter(t => !selectedPlatformId || t.platformId === selectedPlatformId)
     .sort((a, b) => new Date(b.datetime).getTime() - new Date(a.datetime).getTime() || b.createdAt - a.createdAt);
 
@@ -272,7 +272,7 @@ export default function TransactionHall() {
                 >
                   <div className="w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0" style={{ backgroundColor: (w.color || '#94a3b8') + '20' }}>
                     {w.icon ? (
-                      <WalletIconImg iconId={w.icon} size={18} />
+                      <span>{w.icon}</span>
                     ) : (
                       <Wallet className="w-4 h-4" style={{ color: w.color }} />
                     )}

@@ -14,7 +14,7 @@ import {
 interface Props {
   open: boolean;
   onClose: () => void;
-  onAdd: (data: { name: string; icon: string; color: string }) => void;
+  onAdd: (data: { name: string; icon: string; color: string }) => Promise<boolean>;
 }
 
 const ICON_OPTIONS = [
@@ -88,9 +88,9 @@ export default function AddCategoryModal({ open, onClose, onAdd }: Props) {
 
   if (!open) return null;
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     if (!name.trim()) return;
-    onAdd({ name: name.trim(), icon: selectedIcon, color });
+    if(!await onAdd({ name: name.trim(), icon: selectedIcon, color }))return;
     setName('');
     setSelectedIcon('Utensils');
     setColor('#3b82f6');

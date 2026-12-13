@@ -278,19 +278,19 @@ export default function SettingsModal({ open, onClose }: Props) {
       <AddCategoryModal
         open={showAddCategory}
         onClose={() => setShowAddCategory(false)}
-        onAdd={(data) => {
+        onAdd={async (data) => {
           const maxOrder = Math.max(...app.categories.map(c => c.order), -1);
-          app.addCategory({ ...data, order: maxOrder + 1 });
-          setShowAddCategory(false);
+          if(!await app.addCategory({ ...data, order: maxOrder + 1 }))return false;
+          setShowAddCategory(false);return true;
         }}
       />
 
       <AddPlatformModal
         open={showAddPlatform}
         onClose={() => setShowAddPlatform(false)}
-        onAdd={(data) => {
-          app.addPlatform(data);
-          setShowAddPlatform(false);
+        onAdd={async (data) => {
+          if(!await app.addPlatform(data))return false;
+          setShowAddPlatform(false);return true;
         }}
       />
 

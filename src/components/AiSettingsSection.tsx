@@ -3,6 +3,7 @@
 // 三态：规则模式（不用 AI）/ 云端（OpenAI 兼容）/ 本地 Ollama；
 // 每个 provider 各记一份配置（切标签不丢）；测试连接成功自动保存；
 // Key 只存浏览器 localStorage，永不上传后端
+import type { AiConfig } from '@/types';
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { useApp } from '@/contexts/AppContext';
@@ -22,7 +23,7 @@ import type { AiProviderType } from '@/types';
 type UiMode = 'rule' | AiProviderType;
 
 export default function AiSettingsSection(): JSX.Element {
-  const { user, t } = useApp();
+  const { user, t, language } = useApp();
 
   const [uiMode, setUiMode] = useState<UiMode>('openai_compatible');
   const [baseUrl, setBaseUrl] = useState(DEFAULT_AI_CONFIG.openai_compatible.baseUrl);
@@ -227,6 +228,11 @@ export default function AiSettingsSection(): JSX.Element {
             />
           </div>
 
+          {provider === 'ollama' && /^qwen4(?::|$)/i.test(model.trim()) && (
+            <p className="text-xs text-muted-foreground">
+              {language === 'zh' ? 'Qwen4 · 已关闭思考。首次加载可能需要一两分钟。' : 'Qwen4 · Thinking off. Initial loading may take a minute or two.'}
+            </p>
+          )}
           {/* 测试连接结果 */}
           {testMessage && (
             <div

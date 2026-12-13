@@ -6,25 +6,28 @@
 // 最优解落地：扫描探测表头行（不硬编码跳行数）+ 列名模糊映射（全角括号归一化）+ 双条件行过滤（收/支 ∈ {收入,支出} 且 状态含成功）+ 编码容错链（utf-8 → gbk → gb18030）
 // A4 扩展（2026-10-03 二轮调研）：16 个国际/新增来源走 SourceSpec 规格表驱动 —— 每个来源=一条列别名+方向解析规则配置，
 //   方向解析五类：column(收/支列) / sign(正负号) / inOut(支出收入双列) / typeEnum(类型列枚举) / assumeExpense(无方向列默认支出)
+import { alipayCategory } from './alipayBill';
+import { internalMovement,type Movement } from './funding';
+import { isWechatPosted, wechatCategory } from './wechatBill';
 import * as XLSX from 'xlsx';
 import type { Transaction } from '@/types';
 import { loadUserData, saveUserData, USER_DATA_KEYS } from '@/lib/storage';
 import { bigramDice } from '@/lib/aiFeedback';
-import { BUILTIN_CATEGORY_IDS, CATEGORY_KEYWORDS, extractJson, isLocalEndpoint, resolveChannel } from '@/lib/aiParse';
+import { BUILTIN_CATEGORY_IDS, CATEGORY_KEYWORDS, extractJson, isLocalEndpoint, resolveChannel, isQwen4, localTimeout } from '@/lib/aiParse';
 import { loadAiParseMode } from '@/lib/aiConfig';
 import type { AiConfig } from '@/types';
 
 // ---------- 类型 ----------
 
 export type BillSource =
-  | 'wechat' | 'alipay' | 'qq'
+  | 'tng' | 'wechat' | 'alipay' | 'qq'
   | 'paypal' | 'venmo' | 'cashapp' | 'applecard'
   | 'revolut' | 'wise' | 'n26' | 'monzo' | 'starling'
   | 'chase' | 'bofa' | 'wellsfargo' | 'citi'
   | 'paypay' | 'paytm'
   | 'unknown';
 
-export type BillCatSource = 'rule' | 'cache' | 'llm' | 'none';
+export type BillCatSource = 'rule' | 'cache' | 'llm' | 'none' | 'manual';
 
 export interface BillRow {
   id: string;                 // br_ + 序号（UI key）
@@ -36,6 +39,11 @@ export interface BillRow {
   payMethod: string;          // 支付方式/收付款方式
   txId: string;               // 交易单号/交易订单号
   note: string;               // 备注
+  statementPage?:number;
+  statementBalance?:number;
+  reason?: string;
+  kind?: string;
+  status?: string;
   category: string;           // 分类 id（rule/cache/llm 填充；none 为 ''）
   confidence: number;
   catSource: BillCatSource;
@@ -46,6 +54,8 @@ export interface BillRow {
 }
 
 export interface ParsedBill {
+  movements?:Movement[];
+  balances?: { opening:number; closing:number };
   source: BillSource;
   rows: BillRow[];
   skipped: number;            // 被过滤掉的行数（不计收支/未成功/无法解析时间等）
@@ -540,9 +550,16 @@ function parseBillGridIntl(grid: string[][]): ParsedBill | null {
 // ---------- 解析主流程 ----------
 
 /** 解析账单文件（xlsx/xls 走 SheetJS；csv 走编码容错 + 自研解析） */
-export async function parseBillFile(file: File): Promise<ParsedBill> {
+export async function parseBillFile(file: File, password?: string): Promise<ParsedBill> {
   const buf = await file.arrayBuffer();
   const name = file.name.toLowerCase();
+  const returns = import.meta.env.VITE_BILL_RETURNS;
+  if(name.endsWith('.pdf')){
+    const {parseTngPdf}=await import('./tngPdf');
+    const result=await parseTngPdf(buf,password);
+    if(returns) result.rows=await matchReturns(result.rows,returns);
+    return result;
+  }
   let grid: string[][];
   if (name.endsWith('.xlsx') || name.endsWith('.xls')) {
     const wb = XLSX.read(buf, { type: 'array' });
@@ -552,7 +569,43 @@ export async function parseBillFile(file: File): Promise<ParsedBill> {
   } else {
     grid = parseCsvText(decodeBillText(buf));
   }
-  return parseBillGrid(grid);
+  const result = parseBillGrid(grid);
+  const localRules = import.meta.env.VITE_WECHAT_OUTFLOWS;
+  if (localRules && result.source === 'wechat') {
+    result.rows = await applyOutflowRules(result.rows, localRules);
+  }
+  if(returns && result.source==="wechat") result.rows=await matchReturns(result.rows,returns);
+  return result;
+}
+
+export const isProvisional = (r: BillRow) =>
+  (r.source==='wechat'||r.source==='tng'||r.source==='alipay') && ['received','loan_out','bridge_out','repaid','repay_review','topup','reversal'].includes(r.category);
+export const matchReturns=(rows:BillRow[],rules:string)=>matchLocalOrders(rows,rules,true);
+
+// Match specific incoming and outgoing records independently, never by name alone.
+// Local configuration contains SHA-256 digests, not counterparties or raw WeChat IDs.
+export const applyOutflowRules=(rows:BillRow[],rules:string)=>matchLocalOrders(rows,rules,false);
+async function matchLocalOrders(rows: BillRow[], rules: string, incoming:boolean): Promise<BillRow[]> {
+  const matches = new Map<string,string>();
+  for (const token of rules.split(',')) {
+    const allowed = incoming ? /^([a-f0-9]{64}):(repaid|repay_review)$/ : /^([a-f0-9]{64}):(loan_out|bridge_out)$/;
+    const match=allowed.exec(token.trim());
+    if (match) matches.set(match[1], match[2]);
+  }
+  if (!matches.size || !globalThis.crypto?.subtle) return rows;
+  const encoder = new TextEncoder();
+  return Promise.all(rows.map(async (r):Promise<BillRow> => {
+    const eligible=incoming ? r.type==='income' && ((r.source==='wechat'&&r.kind==='转账') || (r.source==='tng'&&['ReceivefromWallet','DUITNOW_RECEIVEFROM'].includes(r.kind??''))) :
+      r.source==='wechat' && r.kind==='商户消费' && r.type==='expense';
+    if(!eligible || !r.txId || r.catSource==='manual'||r.suspiciousDup||/退/.test(r.status||''))return r;
+    const bytes = encoder.encode(r.source+'|' + r.txId + '|' + Math.round(r.amount * 100));
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    const category = matches.get(Array.from(hash, b=>b.toString(16).padStart(2,'0')).join(''));
+    if (!category) return r;
+    const reason = incoming ? (category==='repay_review'?'单独待核对，未冲抵':r.source==='wechat'?'同次周转，微信回款':'同日跨平台回款，按原币核对') :
+    category==='loan_out'? '朋友借款，保留原币记录':'代人周转，保留原币记录';
+    return {...r,category,reason,catSource:'rule',confidence:1};
+  }));
 }
 
 /** 解析二维网格（xlsx/(csv 解析后) 通用入口）：中文来源（微信/支付宝/QQ）→ 原路径；否则 SourceSpec 国际路径 */
@@ -574,15 +627,30 @@ export function parseBillGrid(grid: string[][]): ParsedBill {
   const rows: BillRow[] = [];
   let skipped = 0;
   const seenTxIds = new Set<string>();
+  const movements:Movement[]=[];
 
   for (let i = header.index + 1; i < grid.length; i++) {
     const row = grid[i] || [];
     if (!row.some(c => String(c ?? '').trim() !== '')) continue;
 
-    const direction = parseDirection(cell(row, 'direction'));
-    if (!direction) { skipped++; continue; }              // 不计收支 / "/" / 空（含退款行）
+    const rawDirection=cell(row,'direction');
+    const direction = parseDirection(rawDirection);
     const status = cell(row, 'status');
-    if (status && !OK_STATUS_RE.test(status)) { skipped++; continue; }  // 交易关闭/已撤销等
+    const kind = cell(row,'typeHint');
+    const method = cell(row,'payMethod');
+    if (!direction) {
+      if ((source==='alipay'||source==='wechat') && /^(不计收支|\/)$/.test(rawDirection) && /^(交易成功|支付成功|已到账|已存入零钱|资金已到账)$/.test(status)) {
+        const pair=internalMovement(source,kind,cell(row,'merchant'),cell(row,'item'),method);
+        const datetime=normalizeBillDatetime(cell(row,'date')),amount=parseBillAmount(cell(row,'amount')),txId=cell(row,'txId');
+        if(pair && datetime && amount>0 && txId && !seenTxIds.has(txId)){
+          movements.push({...pair,amount,datetime,txId,note:[kind,cell(row,'item')].filter(t=>t&&t!=='/').join(' ')});
+          seenTxIds.add(txId);
+          continue;
+        }
+      }
+      skipped++;continue;
+    }
+    if (status && !OK_STATUS_RE.test(status) && !(source==='wechat' && isWechatPosted(status, direction, kind))) { skipped++; continue; }  // 交易关闭/已撤销等
 
     const datetime = normalizeBillDatetime(cell(row, 'date'));
     const amount = parseBillAmount(cell(row, 'amount'));
@@ -596,10 +664,15 @@ export function parseBillGrid(grid: string[][]): ParsedBill {
     const suspiciousDup = txId !== '' && seenTxIds.has(txId);
     if (txId) seenTxIds.add(txId);
 
-    const rule = ruleCategorizeBill(merchant, item);
+    const decision = source==='alipay' ? alipayCategory(kind,merchant,item,direction,amount)
+    : source==='wechat' && kind ? wechatCategory(kind, merchant, item, direction, status, amount) : undefined;
+    const rule = decision ?? ruleCategorizeBill(merchant, item);
     rows.push({
       id: `br_${rows.length + 1}`,
       datetime,
+      kind,
+      status,
+      reason: decision?.reason,
       type: direction,
       amount,
       merchant,
@@ -611,11 +684,21 @@ export function parseBillGrid(grid: string[][]): ParsedBill {
       confidence: rule.confidence,
       catSource: rule.category ? 'rule' : 'none',
       source,
+      currency:source==='wechat'||source==='alipay'?'CNY':undefined,
       suspiciousDup,
     });
   }
+  // Reuse a known store alias within this file only, never fuzzy-match a payment platform.
+  if (source === 'wechat') {
+    const fruitStores = new Set(rows.filter(r=>r.reason==='水果零售' && /SERENITA MARKETING/i.test(r.merchant)).map(r=>r.merchant));
+    for (const r of rows) {
+      if (r.kind==='商户消费' && !r.category && fruitStores.has(r.merchant)) {
+        Object.assign(r, { category:'grocery', confidence:0.75, catSource:'rule', reason:'同一商户其他商品标明 Sitrus' });
+      }
+    }
+  }
   if (skipped > 0) warnings.push(`${skipped} rows skipped`);
-  return { source, rows, skipped, warnings };
+  return { source, rows, skipped, warnings, ...(movements.length?{movements}:{}) };
 }
 
 // ---------- 分类：规则 / 缓存 / LLM 批量 ----------
@@ -687,8 +770,9 @@ export async function batchCategorize(rows: BillRow[], opts: CategorizeOptions):
   // 1) 缓存优先
   const pending: { row: BillRow; idx: number }[] = [];
   result.forEach((r, idx) => {
-    if (r.catSource === 'rule') return;
-    const hit = findCachedCategory(cache, r.merchant, r.item);
+    if (r.catSource === 'rule' || r.catSource === 'manual') return;
+    if(r.source==='tng' && /Wallet|DUITNOW_/i.test(r.kind??'')) return;
+    const hit = (r.source==='wechat'||r.source==='tng'||r.source==='alipay') ? cache[cacheKeyOf(r.merchant, r.item)] : findCachedCategory(cache, r.merchant, r.item);
     if (hit) {
       r.category = hit.category;
       r.confidence = hit.confidence;
@@ -715,7 +799,7 @@ export async function batchCategorize(rows: BillRow[], opts: CategorizeOptions):
   // 3) LLM 分块
   const config = opts.config;
   const isLocal = channel === 'local_ollama' || (config ? isLocalEndpoint(config.baseUrl) : false);
-  const timeoutMs = isLocal ? 60000 : (channel === 'proxy' ? 25000 : 20000);
+  const timeoutMs = isLocal ? localTimeout(config!.model, 60000) : (channel === 'proxy' ? 25000 : 20000);
   let done = 0;
   for (let start = 0; start < pending.length; start += LLM_CHUNK) {
     const chunk = pending.slice(start, start + LLM_CHUNK);
@@ -760,7 +844,7 @@ export async function batchCategorize(rows: BillRow[], opts: CategorizeOptions):
           const c = String((item as { c?: unknown }).c ?? '');
           const cf = Math.min(1, Math.max(0, Number((item as { cf?: unknown }).cf ?? 0.5)));
           const target = chunk[i - 1];
-          if (!target || !BUILTIN_CATEGORY_IDS.includes(c)) continue;
+          if (!target || !BUILTIN_CATEGORY_IDS.some(id => id === c)) continue;
           target.row.category = c;
           target.row.confidence = cf;
           target.row.catSource = 'llm';
@@ -842,17 +926,18 @@ async function callOllama(config: AiConfig, system: string, user: string, timeou
         ],
         stream: false,
         think: false,
-        options: { num_ctx: 4096, temperature: 0 },
+        options: { num_ctx: 4096, temperature: 0, ...(isQwen4(config.model) ? { num_predict: 1536 } : {}) },
       }),
     });
     // 双协议兼容（与 aiParse 同策略）：LM Studio / llama.cpp / vLLM 等无 Ollama 原生
     // /api/chat 端点 → 400/404/405/422 时改走 OpenAI 兼容 /v1/chat/completions
-    if (res.status === 400 || res.status === 404 || res.status === 405 || res.status === 422) {
+    if (!isQwen4(config.model) && [400, 404, 405, 422].includes(res.status)) {
       clearTimeout(timer);
       return await callOpenAiCompatible(config, system, user, timeoutMs);
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as { message?: { content?: string } };
+    const data = (await res.json()) as { message?: { content?: string }; done_reason?: string };
+    if (data.done_reason === 'length') throw new Error('Ollama response truncated');
     const content = data.message?.content ?? '';
     if (!content) throw new Error('empty response');
     return content;
@@ -871,23 +956,55 @@ function normalizeEndpointLocal(baseUrl: string): string {
 
 // ---------- 去重与导入 ----------
 
-/** 既有交易指纹集：日期|金额|类型 */
-export function buildFingerprintSet(transactions: Transaction[]): Set<string> {
-  return new Set(
-    transactions.map(t => `${t.datetime.slice(0, 10)}|${t.amount.toFixed(2)}|${t.type}`),
-  );
+type Entry=Pick<Transaction,'amount'|'datetime'|'type'|'currency'>;
+export const fingerprint=(t:Entry)=>[t.datetime.slice(0,10),t.amount.toFixed(2),t.type,t.currency].join('|');
+export function buildFingerprintSet(transactions:Entry[]){
+  return new Set(transactions.map(fingerprint));
 }
-
-/** 标记疑似重复（对既有交易：同日+同额+同类型）；文件内同单号已在解析时标记 */
-export function markDuplicates(rows: BillRow[], existing: Transaction[]): BillRow[] {
+export function orderKey(r:BillRow){
+  return r.txId?JSON.stringify([r.source,r.txId]):undefined;
+}
+export function markDuplicates(rows:BillRow[],existing:(Entry & {importId?:string})[],primary='CNY'):BillRow[]{
   const fp = buildFingerprintSet(existing);
-  return rows.map(r => ({
-    ...r,
-    suspiciousDup: r.suspiciousDup || fp.has(`${r.datetime.slice(0, 10)}|${r.amount.toFixed(2)}|${r.type}`),
-  }));
+  const orders = new Set(existing.map(t => t.importId).filter(Boolean));
+  // Split imports may contain different WeChat orders for the same day and amount.
+  // Keep the conservative fallback for manual entries and orders from another source.
+  const otherAli = buildFingerprintSet(existing.filter(t => !t.importId?.startsWith('["alipay","')));
+  const otherTng = buildFingerprintSet(existing.filter(t => !t.importId?.startsWith('["tng","')));
+  const otherEntries = buildFingerprintSet(existing.filter(t => !t.importId?.startsWith('["wechat","')));
+  return rows.map(r => {
+    const key = orderKey(r);
+    const candidates = key && r.source==='alipay'?otherAli:key && r.source === 'wechat' ? otherEntries : key && r.source==='tng' ? otherTng : fp;
+    const matches = candidates.has(fingerprint({...r, currency: r.currency ?? primary}));
+    return {...r, suspiciousDup: r.suspiciousDup || orders.has(key) || matches};
+  });
 }
 
 /** 账单行 → 交易 note（商户 + 商品，空段自动省略） */
-export function buildBillNote(row: Pick<BillRow, 'merchant' | 'item' | 'note'>): string {
-  return [row.merchant, row.item, row.note].filter(Boolean).join(' ');
+export function buildBillNote(row: Pick<BillRow, 'merchant' | 'item' | 'note' | 'status'>): string {
+  const status = /退/.test(row.status ?? '') ? row.status : '';
+  return [...new Set([row.merchant, row.item, row.note, status].filter(s=>s && s!=='/'))].join(' ');
+}
+
+
+export function needsBillReview(r: BillRow) {
+  return (r.source === 'wechat'||r.source==='tng'||r.source==='alipay') && r.catSource !== 'manual' && r.catSource !== 'rule';
+}
+
+export function billReviewGroups(rows:BillRow[]) {
+  const groups = new Map<string, BillRow[]>();
+  for (const r of rows) {
+    if (!needsBillReview(r) || r.suspiciousDup) continue;
+    const key = JSON.stringify([r.merchant || r.id, r.kind, r.type, r.currency]);
+    const group = groups.get(key) ?? [];
+    group.push(r);
+    groups.set(key, group);
+  }
+  return [...groups.values()].sort((a,b)=>b.length-a.length);
+}
+
+export function assignBillCategory(rows:BillRow[], ids:Set<string>, category:string):BillRow[] {
+  return rows.map(r => ids.has(r.id)
+    ? {...r, category, catSource:category ? 'manual' : 'none', confidence:category ? 1 : 0, reason:undefined}
+    : r);
 }

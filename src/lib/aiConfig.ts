@@ -14,7 +14,7 @@ export const DEFAULT_AI_CONFIG: Record<AiProviderType, Pick<AiConfig, 'baseUrl' 
 /** 输入框 placeholder 示例（仅提示格式，不作为值预填） */
 export const PLACEHOLDER_AI_CONFIG: Record<AiProviderType, Pick<AiConfig, 'baseUrl' | 'model'>> = {
   openai_compatible: { baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' },
-  ollama: { baseUrl: 'http://localhost:11434', model: 'qwen3.5:9b' },
+  ollama: { baseUrl: 'http://localhost:11434', model: 'qwen4:35b-a3b-iq2-xxs' },
 };
 
 /** 读取用户 AI 配置；未配置返回 null */
@@ -44,9 +44,10 @@ export function saveAiConfig(userId: string, cfg: AiConfig): void {
   saveUserData(userId, USER_DATA_KEYS.AI_CONFIG_BY_PROVIDER, map);
 }
 
-/** 清除用户 AI 配置（读回为 null；per-provider 记忆保留，切回时仍有底） */
+/** 清除所有文本模型配置及供应商记录 */
 export function clearAiConfig(userId: string): void {
   saveUserData(userId, USER_DATA_KEYS.AI_CONFIG, null);
+  saveUserData(userId, USER_DATA_KEYS.AI_CONFIG_BY_PROVIDER, {});
 }
 
 // ---------- 解析模式（规则模式选项） ----------
@@ -122,9 +123,10 @@ export async function testConnection(cfg: AiConfig): Promise<TestConnectionResul
       // 探活通过 ≠ 模型可用：必须校验配置的模型已存在，否则出现"7ms 假成功"但真实解析 model not found
       const want = cfg.model.trim();
       const names = result.models;
+      if(!names.length)return {ok:false,error:'未检测到模型 / No models found'};
       if (names.length > 0 && want) {
         const stripTag = (s: string) => s.replace(/:.*$/, '');
-        const installed = names.some(n => n === want || stripTag(n) === stripTag(want));
+        const installed = names.some(n => n === want || (!want.includes(':') && stripTag(n)===want));
         if (!installed) {
           return { ok: false, error: `模型 ${want} 未安装（已安装：${names.slice(0, 5).join('、')}）` };
         }
@@ -156,5 +158,25 @@ export async function testConnection(cfg: AiConfig): Promise<TestConnectionResul
     return { ok: false, error: msg === 'The operation was aborted.' || msg === 'AbortError' ? 'timeout' : msg };
   } finally {
     dispose();
+  }
+}
+
+/** A local development preset is applied once. Later changes, including clear and rule-only, win. */
+export function installLocalProfile(uid: string, baseUrl?: string, model?: string) {
+  if (!baseUrl || !model || !/^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}$/.test(baseUrl)) return;
+  const profile = { provider: 'ollama' as const, baseUrl, model };
+  const marker = 'unitally-local-profile:' + uid;
+  const signature = JSON.stringify(profile);
+  try {
+    if (localStorage.getItem(marker) === signature) return;
+    const active = loadAiConfig(uid);
+    if (active && active.provider === 'openai_compatible') saveAiConfig(uid, active);
+    saveAiConfig(uid, profile);
+    saveAiParseMode(uid, 'auto');
+    if (JSON.stringify(loadAiConfig(uid)) === signature && loadAiParseMode(uid) === 'auto') {
+      localStorage.setItem(marker, signature);
+    }
+  } catch {
+    console.warn('Could not save the local AI preset.');
   }
 }

@@ -1,5 +1,5 @@
 // A6：账单截图识别（双轨）
-// 轨道 A（默认）：多模态 VL 云端直连（OpenAI 兼容，默认 GLM-4V-Flash）—— 截图 → 结构化 JSON
+// 轨道 A（默认）：多模态 VL 云端直连（OpenAI 兼容，默认 GLM-4.6V-Flash）—— 截图 → 结构化 JSON
 // 轨道 B（预留）：自训专用模型 —— 本地 HTTP 服务（如 ONNX/浏览器推理的旁路服务），实现同一 JSON 契约即可接入
 // 设计约束：
 // - 两轨共用同一出口 schema（ScreenshotTx）与确认 UI；应用本身不经手截图（BYOK 直连）
@@ -20,17 +20,27 @@ export interface ScreenshotConfig {
   model: string;     // vl_openai 推荐 glm-4.6v-flash（快捷按钮填入）；custom_local 由服务端决定
 }
 
-// 默认值不预填任何供应商/模型（用户明确要求）；首次使用由配置面板的
-// "智谱 glm-4.6v-flash（免费）" 快捷按钮显式填入，或用户手动填写
+// Keep the vision profile separate from the text model. Credentials never cross providers.
 export const DEFAULT_SCREENSHOT_CONFIG: ScreenshotConfig = {
   provider: 'vl_openai',
-  baseUrl: '',
+  baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
   apiKey: '',
-  model: '',
+  model: 'glm-4.6v-flash',
 };
 
 export function loadScreenshotConfig(userId: string): ScreenshotConfig {
-  return { ...DEFAULT_SCREENSHOT_CONFIG, ...loadUserData<Partial<ScreenshotConfig>>(userId, USER_DATA_KEYS.AI_SHOT_CONFIG, {}) };
+  const saved = loadUserData<Partial<ScreenshotConfig>>(userId, USER_DATA_KEYS.AI_SHOT_CONFIG, {});
+  if (saved?.provider === 'custom_local') {
+    return { provider: 'custom_local', baseUrl: saved.baseUrl || '', apiKey: '', model: '' };
+  }
+  if (!saved?.baseUrl && !saved?.apiKey) return { ...DEFAULT_SCREENSHOT_CONFIG };
+  // Never assign a cloud endpoint to an existing key with no known owner.
+  return { ...DEFAULT_SCREENSHOT_CONFIG, ...saved, baseUrl: saved.baseUrl || '' };
+}
+
+export function isZhipuVision(cfg: ScreenshotConfig) {
+  return cfg.provider === 'vl_openai' &&
+    normalizeEndpoint(cfg.baseUrl) === normalizeEndpoint(DEFAULT_SCREENSHOT_CONFIG.baseUrl);
 }
 
 export function saveScreenshotConfig(userId: string, cfg: ScreenshotConfig): void {
@@ -92,6 +102,7 @@ export async function compressImage(file: File, maxDim = 1600, quality = 0.85): 
 // ---------- 轨道 A：VL 云端直连（OpenAI 兼容 image_url；失败自动重试一次） ----------
 
 async function parseViaVl(cfg: ScreenshotConfig, imageDataUrl: string, signal?: AbortSignal): Promise<ScreenshotTx[]> {
+  if (isZhipuVision(cfg) && !cfg.apiKey.trim()) throw new Error('请先填写智谱 API Key / Enter a Zhipu API key');
   const attempt = async (retry: boolean): Promise<string> => {
     const textPart = retry ? `${SCREENSHOT_PARSE_SYSTEM}\n（只输出 JSON，不要任何其他文字）` : SCREENSHOT_PARSE_SYSTEM;
     const ctrl = new AbortController();
@@ -106,10 +117,12 @@ async function parseViaVl(cfg: ScreenshotConfig, imageDataUrl: string, signal?: 
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${cfg.apiKey || ''}`,
+          ...(cfg.apiKey.trim() ? { Authorization: 'Bearer ' + cfg.apiKey.trim() } : {}),
         },
         body: JSON.stringify({
-          model: cfg.model,
+          model: cfg.model.trim(),
+          ...(isZhipuVision(cfg) && cfg.model.trim().toLowerCase() === 'glm-4.6v-flash'
+            ? { thinking: { type: 'disabled' } } : {}),
           messages: [
             {
               role: 'user',
@@ -125,8 +138,9 @@ async function parseViaVl(cfg: ScreenshotConfig, imageDataUrl: string, signal?: 
         signal: ctrl.signal,
       });
       if (!res.ok) {
-        const bodyText = await res.text().catch(() => '');
-        throw new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 120)}` : ''}`);
+        const detail = await res.json().catch(() => null);
+        const code = String(detail?.error?.code ?? '');
+        throw new Error('HTTP ' + res.status + (/^\d+$/.test(code) ? ' (' + code + ')' : ''));
       }
       const data = await res.json();
       const content = data?.choices?.[0]?.message?.content;
@@ -138,14 +152,13 @@ async function parseViaVl(cfg: ScreenshotConfig, imageDataUrl: string, signal?: 
     }
   };
 
-  let content: string;
-  try {
-    content = await attempt(false);
-  } catch {
-    content = await attempt(true); // 与一句话记账管线同款的"只输出 JSON"重试
-  }
-  const parsed = extractJson<{ transactions?: unknown }>(content);
-  const arr = Array.isArray(parsed?.transactions) ? parsed.transactions : Array.isArray(parsed) ? parsed : null;
+  const decode = (raw: string) => {
+    const parsed = extractJson<{ transactions?: unknown }>(raw);
+    return Array.isArray(parsed?.transactions) ? parsed.transactions : Array.isArray(parsed) ? parsed : null;
+  };
+  // Only a malformed successful response merits a second attempt. Never retry auth errors, aborts or 429s.
+  let arr = decode(await attempt(false));
+  if (!arr && !signal?.aborted) arr = decode(await attempt(true));
   if (!arr) throw new Error('no transactions array in response');
   return arr.map(t => normalizeScreenshotTx(t as Record<string, unknown>, 0.8));
 }
@@ -173,8 +186,7 @@ async function parseViaCustom(cfg: ScreenshotConfig, imageDataUrl: string, signa
       signal: ctrl.signal,
     });
     if (!res.ok) {
-      const bodyText = await res.text().catch(() => '');
-      throw new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 120)}` : ''}`);
+      throw new Error('HTTP ' + res.status);
     }
     const data = await res.json();
     const arr = Array.isArray(data?.transactions) ? data.transactions : null;
@@ -198,6 +210,7 @@ function friendlyParseError(err: unknown, cfg: ScreenshotConfig): string {
   if (/^HTTP 401/.test(msg)) return `API Key 无效或已过期（${msg.slice(0, 80)}）`;
   if (/^HTTP 403/.test(msg)) return `无权访问该模型（${msg.slice(0, 80)}）`;
   if (/^HTTP 404/.test(msg)) return `接口路径不存在，请检查 baseUrl（${msg.slice(0, 80)}）`;
+  if (isZhipuVision(cfg) && /^HTTP 429 \(1305\)/.test(msg)) return '智谱模型当前繁忙，请稍后重试（429 / 1305）';
   if (/^HTTP 429/.test(msg)) return `请求频率超限，稍后重试（${msg.slice(0, 80)}）`;
   return msg;
 }
@@ -297,4 +310,29 @@ export function normalizeScreenshotTx(raw: Record<string, unknown>, defaultConfi
 /** 过滤无效行（amount<=0）；datetime 归一化已在 normalize 内兜底 */
 export function filterValidTxs(txs: ScreenshotTx[]): ScreenshotTx[] {
   return txs.filter(t => t.amount > 0);
+}
+
+// The amount appears only in the generated image. Never send the selected file, preview or ledger here.
+export async function testVision(cfg: ScreenshotConfig): Promise<void> {
+  if (cfg.provider !== 'vl_openai') throw new Error('Select a vision API');
+  if (isZhipuVision(cfg) && !cfg.apiKey.trim()) throw new Error('请先填写智谱 API Key / Enter a Zhipu API key');
+  const canvas = document.createElement('canvas');
+  canvas.width = 720;
+  canvas.height = 340;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable');
+  ctx.fillStyle = 'white';
+  ctx.fillRect(0, 0, 720, 340);
+  ctx.fillStyle = 'black';
+  ctx.font = '32px sans-serif';
+  ctx.fillText('UniTally Test Cafe', 40, 65);
+  ctx.fillText('2026-01-15 12:08', 40, 125);
+  ctx.font = 'bold 46px sans-serif';
+  ctx.fillText('付款成功  -26.37 CNY', 40, 245);
+  const result = await parseScreenshot(canvas.toDataURL('image/jpeg', 0.95), cfg);
+  if (result.error) throw new Error(result.error);
+  const [row] = result.transactions;
+  if (result.transactions.length !== 1 || row.amount !== 26.37 || row.type !== 'expense' || row.rawMismatch) {
+    throw new Error('测试图片的金额或收支未识别正确 / Image test failed');
+  }
 }

@@ -1,12 +1,37 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import type { Transaction, Wallet, Category, Platform, ThemeMode, User, Budget, Subscription, UIStyle } from '@/types';
-import { STORAGE_KEYS, USER_DATA_KEYS, loadFromStorage, saveToStorage, loadUserData, saveUserData, clearUserData } from '@/lib/storage';
+import type {
+  Transaction,
+  Wallet,
+  Category,
+  Platform,
+  ThemeMode,
+  User,
+  Budget,
+  Subscription,
+  UIStyle,
+} from '@/types';
+import { STORAGE_KEYS, loadFromStorage, saveToStorage } from '@/lib/storage';
+import { routeBill, type BillWallet } from '@/lib/billWallet';
+import { useLedger } from '@/hooks/useLedger';
+import {
+  createFromBackup,
+  parseBackup,
+  appendRows,
+  BookError,
+  makeId,
+  download,
+  rawRecovery,
+  type Book,
+  type Draft,
+  type Snapshot,
+} from '@/lib/ledger';
+import { getHistoricalRate } from '@/lib/exchangeRates';
+import { toast } from 'sonner';
 import { DEFAULT_CATEGORIES, DEFAULT_PLATFORMS } from '@/lib/defaults';
-import { fetchLatestRate, fetchHistoricalRates } from '@/lib/exchangeRates';
+import { fetchLatestRate } from '@/lib/exchangeRates';
 import { authService } from '@/lib/auth';
 import { translations, type Language } from '@/lib/i18n';
 import { useSubscription } from '@/contexts/SubscriptionContext';
-import { PLAN_FEATURES } from '@/lib/plans';
 
 // ===== TODO(TEMP): 临时免登录直入（体验 AI 功能用）。恢复登录时把 DEV_BYPASS_AUTH 改回 false 即可 =====
 const DEV_BYPASS_AUTH = true;
@@ -41,7 +66,11 @@ interface AppContextType {
   secondaryCurrency: string;
   latestRate: number;
   rateLoading: boolean;
-  t: typeof translations.zh;
+  t: (typeof translations)[Language];
+  snapshot?: Snapshot;
+  restoreBook: (book: Book | null, expected: Snapshot) => Promise<boolean>;
+  finishSetup: (wallets: Omit<Wallet, 'id'>[], avatar: string | null, bookName: string) => Promise<boolean>;
+  addTransactions: (rows: Draft[], destination?: BillWallet, opening?: number) => Promise<boolean>;
   isPremium: boolean;
 
   login: (email: string, password: string) => Promise<void>;
@@ -49,34 +78,34 @@ interface AppContextType {
   register: (email: string, password: string, name: string) => Promise<void>;
   logout: () => void;
 
-  addTransaction: (t: Omit<Transaction, 'id' | 'createdAt'>) => void;
-  updateTransaction: (t: Transaction) => void;
-  deleteTransaction: (id: string) => void;
-  clearTransactions: () => void;
+  addTransaction: (t: Omit<Transaction, 'id' | 'createdAt'>) => Promise<boolean>;
+  updateTransaction: (t: Transaction, original?: Transaction) => Promise<boolean>;
+  deleteTransaction: (id: string) => Promise<boolean>;
+  clearTransactions: (expected?: Snapshot) => Promise<boolean>;
 
-  addWallet: (w: Omit<Wallet, 'id'>) => void;
-  updateWallet: (w: Wallet) => void;
-  deleteWallet: (id: string) => void;
-  reorderWallets: (wallets: Wallet[]) => void;
+  addWallet: (w: Omit<Wallet, 'id'>) => Promise<boolean>;
+  updateWallet: (w: Wallet, original?: Wallet) => Promise<boolean>;
+  deleteWallet: (id: string) => Promise<boolean>;
+  reorderWallets: (wallets: Wallet[]) => Promise<boolean>;
 
-  addCategory: (c: Omit<Category, 'id'>) => void;
-  updateCategory: (c: Category) => void;
-  deleteCategory: (id: string) => void;
-  reorderCategories: (cats: Category[]) => void;
-  resetCategories: () => void;
+  addCategory: (c: Omit<Category, 'id'>) => Promise<boolean>;
+  updateCategory: (c: Category) => Promise<boolean>;
+  deleteCategory: (id: string) => Promise<boolean>;
+  reorderCategories: (cats: Category[]) => Promise<boolean>;
+  resetCategories: () => Promise<boolean>;
 
-  addPlatform: (p: Omit<Platform, 'id'>) => void;
-  updatePlatform: (p: Platform) => void;
-  deletePlatform: (id: string) => void;
-  resetPlatforms: () => void;
+  addPlatform: (p: Omit<Platform, 'id'>) => Promise<boolean>;
+  updatePlatform: (p: Platform) => Promise<boolean>;
+  deletePlatform: (id: string) => Promise<boolean>;
+  resetPlatforms: () => Promise<boolean>;
 
-  addBudget: (b: Omit<Budget, 'id' | 'createdAt'>) => void;
-  updateBudget: (b: Budget) => void;
-  deleteBudget: (id: string) => void;
+  addBudget: (b: Omit<Budget, 'id' | 'createdAt'>) => Promise<boolean>;
+  updateBudget: (b: Budget, original?: Budget) => Promise<boolean>;
+  deleteBudget: (id: string) => Promise<boolean>;
 
-  addSubscription: (s: Omit<Subscription, 'id' | 'createdAt'>) => void;
-  updateSubscription: (s: Subscription) => void;
-  deleteSubscription: (id: string) => void;
+  addSubscription: (s: Omit<Subscription, 'id' | 'createdAt'>) => Promise<boolean>;
+  updateSubscription: (s: Subscription, original?: Subscription) => Promise<boolean>;
+  deleteSubscription: (id: string) => Promise<boolean>;
 
   setTheme: (t: ThemeMode) => void;
   setThemeColor: (c: string) => void;
@@ -86,9 +115,9 @@ interface AppContextType {
   setSetupCompleted: (v: boolean) => void;
   setBookName: (n: string) => void;
   setCurrencies: (c: string[]) => void;
-  addCurrency: (c: string) => boolean;
-  removeCurrency: (c: string) => boolean;
-  setPrimaryCurrency: (c: string) => void;
+  addCurrency: (c: string) => Promise<boolean>;
+  removeCurrency: (c: string) => Promise<boolean>;
+  setPrimaryCurrency: (c: string) => Promise<boolean>;
   refreshRates: (from?: string, to?: string) => Promise<void>;
 }
 
@@ -100,167 +129,72 @@ export function useApp() {
   return ctx;
 }
 
-function genId() {
-  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+function replaceRow<T extends { id: string }>(list: T[], item: T, original?: T) {
+  const index = list.findIndex((v) => v.id === item.id);
+  if (index < 0 || (original && JSON.stringify(original) !== JSON.stringify(list[index])))
+    throw new BookError('该记录已更新，请关闭后重新编辑 / Record changed. Reopen to edit.');
+  list[index] = item;
 }
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const subscription = useSubscription();
   const isPremium = subscription.isPremium;
-  
+
   const [user, setUser] = useState<User | null>(() =>
-    DEV_BYPASS_AUTH ? DEV_DEMO_USER : loadFromStorage(STORAGE_KEYS.USER, null)
+    DEV_BYPASS_AUTH ? DEV_DEMO_USER : loadFromStorage(STORAGE_KEYS.USER, null),
   );
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() =>
-    DEV_BYPASS_AUTH ? true : authService.isAuthenticated()
+    DEV_BYPASS_AUTH ? true : authService.isAuthenticated(),
   );
   const [authLoading, setAuthLoading] = useState<boolean>(true);
-  
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [wallets, setWallets] = useState<Wallet[]>([]);
-  const [categories, setCategories] = useState<Category[]>([]);
-  const [platforms, setPlatforms] = useState<Platform[]>([]);
-  const [budgets, setBudgets] = useState<Budget[]>([]);
-  const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
-  
-  const [theme, setThemeState] = useState<ThemeMode>(() =>
-    loadFromStorage(STORAGE_KEYS.THEME, 'light')
-  );
+
+  const [theme, setThemeState] = useState<ThemeMode>(() => loadFromStorage(STORAGE_KEYS.THEME, 'light'));
   const [themeColor, setThemeColorState] = useState<string>(() =>
-    loadFromStorage(STORAGE_KEYS.THEME_COLOR, 'blue')
+    loadFromStorage(STORAGE_KEYS.THEME_COLOR, 'blue'),
   );
   const [uiStyle, setUIStyleState] = useState<UIStyle>(() =>
-    loadFromStorage(STORAGE_KEYS.UI_STYLE, 'default')
+    loadFromStorage(STORAGE_KEYS.UI_STYLE, 'default'),
   );
-  const [language, setLanguageState] = useState<Language>(() =>
-    loadFromStorage(STORAGE_KEYS.LANGUAGE, 'zh')
-  );
-  const [setupCompleted, setSetupCompletedState] = useState<boolean>(false);
-  const [bookName, setBookNameState] = useState<string>('');
-  const [currencies, setCurrenciesState] = useState<string[]>(() =>
-    loadFromStorage(STORAGE_KEYS.CURRENCIES, ['CNY', 'MYR'])
-  );
-  const [latestRate, setLatestRate] = useState(1);
+  const [language, setLanguageState] = useState<Language>(() => loadFromStorage(STORAGE_KEYS.LANGUAGE, 'zh'));
+  const {
+    book,
+    save,
+    value: snapshot,
+    loading: ledgerLoading,
+    error,
+  } = useLedger(user?.id, language === 'zh');
+  const {
+    transactions,
+    wallets,
+    categories,
+    platforms,
+    budgets,
+    subscriptions,
+    avatar,
+    setupCompleted,
+    bookName,
+    currencies,
+  } = book;
+  const [latestRate, setLatestRate] = useState(NaN);
   const [rateLoading, setRateLoading] = useState(false);
-  
+
   const t = translations[language];
 
   const primaryCurrency = currencies[0] || 'CNY';
   const secondaryCurrency = currencies[1] || 'MYR';
 
-  // 缺失默认项补入；用户主动删除的默认分类（tombstone）不复活；自定义分类原样保留
-  const mergeWithDefaults = <T extends { id: string }>(existing: T[], defaults: T[], deletedIds: Set<string>): T[] => {
-    const existingIds = new Set(existing.map(item => item.id));
-
-    const merged = [...existing];
-
-    for (const defaultItem of defaults) {
-      if (!existingIds.has(defaultItem.id) && !deletedIds.has(defaultItem.id)) {
-        merged.push(defaultItem);
-      }
-    }
-
-    return merged;
-  };
-
   useEffect(() => {
-    if (user?.id) {
-      const userTransactions = loadUserData<Transaction[]>(user.id, USER_DATA_KEYS.TRANSACTIONS, []);
-      const userWallets = loadUserData<Wallet[]>(user.id, USER_DATA_KEYS.WALLETS, []);
-      const userCategories = loadUserData<Category[]>(user.id, USER_DATA_KEYS.CATEGORIES, DEFAULT_CATEGORIES);
-      const userPlatforms = loadUserData<Platform[]>(user.id, USER_DATA_KEYS.PLATFORMS, DEFAULT_PLATFORMS);
-      const userBudgets = loadUserData<Budget[]>(user.id, USER_DATA_KEYS.BUDGETS, []);
-      const userSubscriptions = loadUserData<Subscription[]>(user.id, USER_DATA_KEYS.SUBSCRIPTIONS, []);
-      const userAvatar = loadUserData<string | null>(user.id, USER_DATA_KEYS.AVATAR, null);
-      const userSetupCompleted = loadUserData<boolean>(user.id, USER_DATA_KEYS.SETUP_COMPLETED, false);
-      const userBookName = loadUserData<string>(user.id, USER_DATA_KEYS.BOOK_NAME, '');
-
-      setTransactions(userTransactions);
-      setWallets(userWallets);
-
-      const deletedDefaultIds = new Set(loadUserData<string[]>(user.id, USER_DATA_KEYS.DELETED_DEFAULT_CATEGORIES, []));
-      const mergedCategories = mergeWithDefaults(userCategories, DEFAULT_CATEGORIES, deletedDefaultIds);
-      setCategories(mergedCategories);
-
-      setPlatforms(userPlatforms);
-      setBudgets(userBudgets);
-      setSubscriptions(userSubscriptions);
-      setAvatarState(userAvatar);
-      setSetupCompletedState(userSetupCompleted);
-      setBookNameState(userBookName);
-    } else {
-      setTransactions([]);
-      setWallets([]);
-      setCategories(DEFAULT_CATEGORIES);
-      setPlatforms(DEFAULT_PLATFORMS);
-      setBudgets([]);
-      setSubscriptions([]);
-      setAvatarState(null);
-      setSetupCompletedState(false);
-      setBookNameState('');
-    }
-  }, [user?.id]);
-
+    saveToStorage(STORAGE_KEYS.THEME, theme);
+  }, [theme]);
   useEffect(() => {
-    if (user?.id) {
-      saveUserData(user.id, USER_DATA_KEYS.TRANSACTIONS, transactions);
-    }
-  }, [transactions, user?.id]);
-
+    saveToStorage(STORAGE_KEYS.THEME_COLOR, themeColor);
+  }, [themeColor]);
   useEffect(() => {
-    if (user?.id) {
-      saveUserData(user.id, USER_DATA_KEYS.WALLETS, wallets);
-    }
-  }, [wallets, user?.id]);
-
+    saveToStorage(STORAGE_KEYS.UI_STYLE, uiStyle);
+  }, [uiStyle]);
   useEffect(() => {
-    if (user?.id) {
-      saveUserData(user.id, USER_DATA_KEYS.CATEGORIES, categories);
-    }
-  }, [categories, user?.id]);
-
-  useEffect(() => {
-    if (user?.id) {
-      saveUserData(user.id, USER_DATA_KEYS.PLATFORMS, platforms);
-    }
-  }, [platforms, user?.id]);
-
-  useEffect(() => {
-    if (user?.id) {
-      saveUserData(user.id, USER_DATA_KEYS.BUDGETS, budgets);
-    }
-  }, [budgets, user?.id]);
-
-  useEffect(() => {
-    if (user?.id) {
-      saveUserData(user.id, USER_DATA_KEYS.SUBSCRIPTIONS, subscriptions);
-    }
-  }, [subscriptions, user?.id]);
-
-  useEffect(() => { saveToStorage(STORAGE_KEYS.THEME, theme); }, [theme]);
-  useEffect(() => { saveToStorage(STORAGE_KEYS.THEME_COLOR, themeColor); }, [themeColor]);
-  useEffect(() => { saveToStorage(STORAGE_KEYS.UI_STYLE, uiStyle); }, [uiStyle]);
-  useEffect(() => { saveToStorage(STORAGE_KEYS.LANGUAGE, language); }, [language]);
-  useEffect(() => { 
-    if (user?.id) {
-      saveUserData(user.id, USER_DATA_KEYS.SETUP_COMPLETED, setupCompleted);
-    }
-  }, [setupCompleted, user?.id]);
-  useEffect(() => {
-    if (user?.id) {
-      saveUserData(user.id, USER_DATA_KEYS.BOOK_NAME, bookName);
-    }
-  }, [bookName, user?.id]);
-  useEffect(() => { saveToStorage(STORAGE_KEYS.CURRENCIES, currencies); }, [currencies]);
-
-  const [avatar, setAvatarState] = useState<string | null>(null);
-  
-  useEffect(() => {
-    if (user?.id) {
-      saveUserData(user.id, USER_DATA_KEYS.AVATAR, avatar);
-    }
-  }, [avatar, user?.id]);
-
+    saveToStorage(STORAGE_KEYS.LANGUAGE, language);
+  }, [language]);
   useEffect(() => {
     const initAuth = async () => {
       if (DEV_BYPASS_AUTH) {
@@ -307,99 +241,176 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     document.documentElement.lang = language;
   }, [language]);
 
-  const refreshRates = useCallback(async (from?: string, to?: string) => {
-    const fromCurrency = from || primaryCurrency;
-    const toCurrency = to || secondaryCurrency;
-    if (fromCurrency === toCurrency) {
-      setLatestRate(1);
-      return;
-    }
-    setRateLoading(true);
-    try {
-      const rate = await fetchLatestRate(fromCurrency, toCurrency);
-      setLatestRate(rate);
-    } catch (error) {
-      console.warn('Failed to refresh exchange rates:', error);
-    }
-    setRateLoading(false);
-  }, [primaryCurrency, secondaryCurrency]);
-
-  useEffect(() => {
-    refreshRates();
-  }, [refreshRates]);
-
-  const addTransaction = useCallback((t: Omit<Transaction, 'id' | 'createdAt'>) => {
-    setTransactions(prev => [{ ...t, id: genId(), createdAt: Date.now() }, ...prev]);
-  }, []);
-  const updateTransaction = useCallback((t: Transaction) => {
-    setTransactions(prev => prev.map(x => x.id === t.id ? t : x));
-  }, []);
-  const deleteTransaction = useCallback((id: string) => {
-    setTransactions(prev => prev.filter(x => x.id !== id));
-  }, []);
-  const clearTransactions = useCallback(() => {
-    setTransactions([]);
-  }, []);
-
-  const addWallet = useCallback((w: Omit<Wallet, 'id'>) => {
-    setWallets(prev => [...prev, { ...w, id: genId() }]);
-  }, []);
-  const updateWallet = useCallback((w: Wallet) => {
-    setWallets(prev => prev.map(x => x.id === w.id ? w : x));
-  }, []);
-  const deleteWallet = useCallback((id: string) => {
-    setWallets(prev => prev.filter(x => x.id !== id));
-  }, []);
-  const reorderWallets = useCallback((w: Wallet[]) => setWallets(w), []);
-
-  const addCategory = useCallback((c: Omit<Category, 'id'>) => {
-    setCategories(prev => [...prev, { ...c, id: genId() }]);
-  }, []);
-  const updateCategory = useCallback((c: Category) => {
-    setCategories(prev => prev.map(x => x.id === c.id ? c : x));
-  }, []);
-  const deleteCategory = useCallback((id: string) => {
-    if (id === 'transfer') return;
-    setCategories(prev => prev.filter(x => x.id !== id));
-    // 删除默认分类记 tombstone：防止刷新后 mergeWithDefaults 把它复活（自定义分类无需记录）
-    if (DEFAULT_CATEGORIES.some(c => c.id === id) && user) {
-      const tombs = loadUserData<string[]>(user.id, USER_DATA_KEYS.DELETED_DEFAULT_CATEGORIES, []);
-      if (!tombs.includes(id)) {
-        saveUserData(user.id, USER_DATA_KEYS.DELETED_DEFAULT_CATEGORIES, [...tombs, id]);
+  const refreshRates = useCallback(
+    async (from?: string, to?: string) => {
+      const fromCurrency = from || primaryCurrency;
+      const toCurrency = to || secondaryCurrency;
+      if (fromCurrency === toCurrency) {
+        setLatestRate(1);
+        return;
       }
-    }
-  }, [user]);
-  const reorderCategories = useCallback((c: Category[]) => setCategories(c), []);
+      setRateLoading(true);
+      try {
+        const rate = await fetchLatestRate(fromCurrency, toCurrency);
+        setLatestRate(rate);
+      } catch (error) {
+        console.warn('Failed to refresh exchange rates:', error);
+      }
+      setRateLoading(false);
+    },
+    [primaryCurrency, secondaryCurrency],
+  );
 
-  const addPlatform = useCallback((p: Omit<Platform, 'id'>) => {
-    setPlatforms(prev => [...prev, { ...p, id: genId() }]);
-  }, []);
-  const updatePlatform = useCallback((p: Platform) => {
-    setPlatforms(prev => prev.map(x => x.id === p.id ? p : x));
-  }, []);
-  const deletePlatform = useCallback((id: string) => {
-    setPlatforms(prev => prev.filter(x => x.id !== id));
-  }, []);
+  const ledgerReady = !!snapshot;
+  useEffect(() => {
+    if (ledgerReady) void refreshRates();
+  }, [refreshRates, ledgerReady]);
 
-  const addBudget = useCallback((b: Omit<Budget, 'id' | 'createdAt'>) => {
-    setBudgets(prev => [...prev, { ...b, id: genId(), createdAt: Date.now() }]);
-  }, []);
-  const updateBudget = useCallback((b: Budget) => {
-    setBudgets(prev => prev.map(x => x.id === b.id ? b : x));
-  }, []);
-  const deleteBudget = useCallback((id: string) => {
-    setBudgets(prev => prev.filter(x => x.id !== id));
-  }, []);
-
-  const addSubscription = useCallback((s: Omit<Subscription, 'id' | 'createdAt'>) => {
-    setSubscriptions(prev => [...prev, { ...s, id: genId(), createdAt: Date.now() }]);
-  }, []);
-  const updateSubscription = useCallback((s: Subscription) => {
-    setSubscriptions(prev => prev.map(x => x.id === s.id ? s : x));
-  }, []);
-  const deleteSubscription = useCallback((id: string) => {
-    setSubscriptions(prev => prev.filter(x => x.id !== id));
-  }, []);
+  const withAmount = (row: Draft, b: Book): Draft => {
+    const wallet = b.wallets.find((w) => w.id === row.walletId);
+    if (!wallet || row.type === 'transfer' || row.currency === wallet.currency)
+      return { ...row, walletAmount: undefined };
+    if (row.walletAmount !== undefined) return row;
+    const rate = getHistoricalRate(row.currency, wallet.currency, row.datetime.slice(0, 10));
+    if (!Number.isFinite(rate))
+      throw new BookError('缺少汇率，请联网更新或选择同币种钱包 / Missing rate. Choose a matching wallet.');
+    return { ...row, walletAmount: Number((row.amount * rate).toFixed(8)) };
+  };
+  const addTransactions = (rows: Draft[], destination?: BillWallet, opening?: number) =>
+    save(
+      (b) =>
+        appendRows(
+          b,
+          destination ? routeBill(b, destination, rows, opening) : rows.map((r) => withAmount(r, b)),
+        ),
+      'append',
+    );
+  const addTransaction: AppContextType['addTransaction'] = (row) =>
+    addTransactions([{ ...row, id: makeId(), createdAt: Date.now() }]);
+  const updateTransaction: AppContextType['updateTransaction'] = (t, old) =>
+    save((b) => {
+      const unchanged =
+        old &&
+        ['amount', 'currency', 'walletId', 'datetime', 'type'].every(
+          (k) => t[k as keyof Transaction] === old[k as keyof Transaction],
+        );
+      const updated = withAmount(
+        { ...t, walletAmount: unchanged ? old.walletAmount : undefined },
+        b,
+      ) as Transaction;
+      replaceRow(b.transactions, updated, old);
+    });
+  const deleteTransaction = (id: string) =>
+    save((b) => {
+      b.transactions = b.transactions.filter((t) => t.id !== id);
+    });
+  const clearTransactions = (expected = snapshot) =>
+    save(
+      (b) => {
+        if (!b.transactions.length) throw new BookError('没有可清空的交易 / No transactions to clear');
+        b.transactions = [];
+      },
+      'replace',
+      expected,
+    );
+  const restoreBook: AppContextType['restoreBook'] = (data, expected) =>
+    save(
+      (b) => {
+        if (data) Object.assign(b, data);
+      },
+      data ? 'replace' : 'undo',
+      expected,
+    );
+  const finishSetup: AppContextType['finishSetup'] = (items, image, name) =>
+    save((b) => {
+      if (b.setupCompleted) throw new BookError('已设置 / Already set up');
+      b.bookName = name;
+      b.avatar = image;
+      b.currencies = items.map((w) => w.currency);
+      b.wallets.push(...items.map((w) => ({ ...w, id: makeId() })));
+      b.setupCompleted = true;
+    });
+  const addWallet: AppContextType['addWallet'] = (w) =>
+    save((b) => {
+      b.wallets.push({ ...w, id: makeId() });
+    });
+  const inUse = (b: Book, id: string) =>
+    b.transactions.some((t) => t.walletId === id || t.toWalletId === id || t.fromWalletId === id);
+  const updateWallet: AppContextType['updateWallet'] = (w, original) =>
+    save((b) => {
+      if (inUse(b, w.id) && b.wallets.find((x) => x.id === w.id)?.currency !== w.currency)
+        throw new BookError('已有流水的钱包不能更改币种 / Currency locked by transactions');
+      replaceRow(b.wallets, w, original);
+    });
+  const deleteWallet = (id: string) =>
+    save((b) => {
+      if (b.wallets.length <= 1 || inUse(b, id))
+        throw new BookError('请保留最后一个钱包及有关联流水的钱包 / Last or linked wallet cannot be deleted');
+      b.wallets = b.wallets.filter((w) => w.id !== id);
+    });
+  const reorderWallets = (items: Wallet[]) =>
+    save((b) => {
+      b.wallets = items;
+    });
+  const addCategory: AppContextType['addCategory'] = (c) =>
+    save((b) => {
+      b.categories.push({ ...c, id: makeId() });
+    });
+  const updateCategory = (c: Category) => save((b) => replaceRow(b.categories, c));
+  const deleteCategory = (id: string) =>
+    save((b) => {
+      if (id === 'transfer') return;
+      b.categories = b.categories.filter((c) => c.id !== id);
+      if (DEFAULT_CATEGORIES.some((c) => c.id === id) && !b.deleted.includes(id)) b.deleted.push(id);
+    });
+  const reorderCategories = (items: Category[]) =>
+    save((b) => {
+      b.categories = items;
+    });
+  const resetCategories = () =>
+    save((b) => {
+      b.categories = DEFAULT_CATEGORIES;
+      b.deleted = [];
+    });
+  const addPlatform: AppContextType['addPlatform'] = (p) =>
+    save((b) => {
+      b.platforms.push({ ...p, id: makeId() });
+    });
+  const updatePlatform = (p: Platform) => save((b) => replaceRow(b.platforms, p));
+  const deletePlatform = (id: string) =>
+    save((b) => {
+      if (b.platforms.length <= 1) throw new BookError('请保留一个平台 / Keep one platform');
+      b.platforms = b.platforms.filter((p) => p.id !== id);
+    });
+  const resetPlatforms = () =>
+    save((b) => {
+      b.platforms = DEFAULT_PLATFORMS;
+    });
+  const addBudget: AppContextType['addBudget'] = (item) =>
+    save((b) => {
+      b.budgets.push({
+        ...item,
+        currency: item.currency ?? b.currencies[0],
+        id: makeId(),
+        createdAt: Date.now(),
+      });
+    });
+  const updateBudget = (item: Budget, original?: Budget) =>
+    save((b) => replaceRow(b.budgets, item, original));
+  const deleteBudget = (id: string) =>
+    save((b) => {
+      b.budgets = b.budgets.filter((x) => x.id !== id);
+    });
+  const addSubscription: AppContextType['addSubscription'] = (item) =>
+    save((b) => {
+      b.subscriptions.push({ ...item, id: makeId(), createdAt: Date.now() });
+    });
+  const updateSubscription = (item: Subscription, original?: Subscription) =>
+    save((b) => replaceRow(b.subscriptions, item, original));
+  const deleteSubscription = (id: string) =>
+    save((b) => {
+      b.subscriptions = b.subscriptions.filter((x) => x.id !== id);
+    });
 
   const login = useCallback(async (email: string, password: string) => {
     setAuthLoading(true);
@@ -438,80 +449,168 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     authService.logout();
     setUser(null);
     setIsAuthenticated(false);
-    setSetupCompletedState(false);
-    setTransactions([]);
-    setWallets([]);
-    setCategories(DEFAULT_CATEGORIES);
-    setPlatforms(DEFAULT_PLATFORMS);
-    setBudgets([]);
-    setSubscriptions([]);
-    setAvatarState(null);
   }, []);
 
   const setTheme = useCallback((t: ThemeMode) => setThemeState(t), []);
   const setThemeColor = useCallback((c: string) => setThemeColorState(c), []);
   const setUIStyle = useCallback((s: UIStyle) => setUIStyleState(s), []);
   const setLanguage = useCallback((l: Language) => setLanguageState(l), []);
-  const setAvatar = useCallback((a: string | null) => setAvatarState(a), []);
-  const setSetupCompleted = useCallback((v: boolean) => setSetupCompletedState(v), []);
-  const setBookName = useCallback((n: string) => setBookNameState(n), []);
-  
-  const setCurrencies = useCallback((c: string[]) => {
-    setCurrenciesState(c);
-  }, []);
-
-  const addCurrency = useCallback((c: string): boolean => {
-    if (currencies.includes(c)) return false;
-    setCurrenciesState(prev => [...prev, c]);
-    return true;
-  }, [currencies]);
-
-  const removeCurrency = useCallback((c: string): boolean => {
-    if (currencies.length <= 2) return false;
-    if (c === primaryCurrency) return false;
-    setCurrenciesState(prev => prev.filter(cur => cur !== c));
-    return true;
-  }, [currencies, primaryCurrency]);
-
-  const setPrimaryCurrency = useCallback((c: string) => {
-    setCurrenciesState(prev => {
-      const filtered = prev.filter(cur => cur !== c);
-      return [c, ...filtered];
+  const setAvatar = (v: string | null) =>
+    save((b) => {
+      b.avatar = v;
     });
-  }, []);
+  const setSetupCompleted = (v: boolean) =>
+    save((b) => {
+      b.setupCompleted = v;
+    });
+  const setBookName = (v: string) =>
+    save((b) => {
+      b.bookName = v;
+    });
+  const setCurrencies = (v: string[]) =>
+    save((b) => {
+      b.currencies = v;
+    });
+  const addCurrency = (v: string) =>
+    save((b) => {
+      if (!b.currencies.includes(v)) b.currencies.push(v);
+    });
+  const removeCurrency = (v: string) =>
+    save((b) => {
+      if (b.currencies.length <= 2 || v === b.currencies[0])
+        throw new BookError('请保留主币种和副币种 / Keep both currencies');
+      b.currencies = b.currencies.filter((c) => c !== v);
+    });
+  const setPrimaryCurrency = (v: string) =>
+    save((b) => {
+      b.currencies = [v, ...b.currencies.filter((c) => c !== v)];
+    });
 
-  const resetCategories = useCallback(() => {
-    setCategories(DEFAULT_CATEGORIES);
-    if (user) {
-      saveUserData(user.id, USER_DATA_KEYS.CATEGORIES, DEFAULT_CATEGORIES);
-      // 用户主动恢复默认 → 清除删除 tombstone，否则默认分类会被 tombstone 挡住
-      saveUserData(user.id, USER_DATA_KEYS.DELETED_DEFAULT_CATEGORIES, []);
-    }
-  }, [user]);
-
-  const resetPlatforms = useCallback(() => {
-    setPlatforms(DEFAULT_PLATFORMS);
-    if (user) {
-      saveUserData(user.id, USER_DATA_KEYS.PLATFORMS, DEFAULT_PLATFORMS);
-    }
-  }, [user]);
-
+  if (error && user)
+    return (
+      <main className="mx-auto max-w-lg p-8 space-y-4">
+        <h1 className="font-bold text-xl">账本保护模式 · Recovery</h1>
+        <p>{error}</p>
+        <p>
+          已停止写入，请勿清除站点数据。请先导出原始记录。 / Writes paused. Keep site data and export a
+          recovery copy.
+        </p>
+        <button
+          className="underline"
+          onClick={async () => {
+            try {
+              download(JSON.stringify(await rawRecovery(user.id)), 'UniTally-recovery.json');
+            } catch {
+              toast.error('导出失败 / Export failed');
+            }
+          }}
+        >
+          导出原始记录 / Export raw data
+        </button>
+        <label className="block underline cursor-pointer">
+          从完整 JSON 备份重建缺失账本 / Rebuild missing book
+          <input
+            className="hidden"
+            type="file"
+            accept=".json"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (!file) return;
+              try {
+                const data = parseBackup(await file.text());
+                if (
+                  !window.confirm(
+                    '确认从备份恢复？原始记录保留。 / Restore backup? ' +
+                      data.transactions.length +
+                      ' entries',
+                  )
+                )
+                  return;
+                await createFromBackup(user.id, data);
+                window.location.reload();
+              } catch {
+                toast.error('无法恢复，请检查备份或已有账本。未覆盖任何记录。 / No records overwritten.');
+              }
+            }}
+          />
+        </label>
+        <button className="block underline" onClick={() => window.location.reload()}>
+          重试 / Retry
+        </button>
+      </main>
+    );
   return (
-    <AppContext.Provider value={{
-      user, isAuthenticated, authLoading,
-      transactions, wallets, categories, platforms, budgets, subscriptions, theme, themeColor, uiStyle, language, avatar, setupCompleted, bookName,
-      currencies, primaryCurrency, secondaryCurrency, latestRate, rateLoading, t,
-      isPremium,
-      login, loginWithGoogle, register, logout,
-      addTransaction, updateTransaction, deleteTransaction, clearTransactions,
-      addWallet, updateWallet, deleteWallet, reorderWallets,
-      addCategory, updateCategory, deleteCategory, reorderCategories, resetCategories,
-      addPlatform, updatePlatform, deletePlatform, resetPlatforms,
-      addBudget, updateBudget, deleteBudget,
-      addSubscription, updateSubscription, deleteSubscription,
-      setTheme, setThemeColor, setUIStyle, setLanguage, setAvatar, setSetupCompleted, setBookName,
-      setCurrencies, addCurrency, removeCurrency, setPrimaryCurrency, refreshRates,
-    }}>
+    <AppContext.Provider
+      value={{
+        user,
+        isAuthenticated,
+        authLoading: authLoading || ledgerLoading,
+        snapshot,
+        restoreBook,
+        finishSetup,
+        addTransactions,
+        transactions,
+        wallets,
+        categories,
+        platforms,
+        budgets,
+        subscriptions,
+        theme,
+        themeColor,
+        uiStyle,
+        language,
+        avatar,
+        setupCompleted,
+        bookName,
+        currencies,
+        primaryCurrency,
+        secondaryCurrency,
+        latestRate,
+        rateLoading,
+        t,
+        isPremium,
+        login,
+        loginWithGoogle,
+        register,
+        logout,
+        addTransaction,
+        updateTransaction,
+        deleteTransaction,
+        clearTransactions,
+        addWallet,
+        updateWallet,
+        deleteWallet,
+        reorderWallets,
+        addCategory,
+        updateCategory,
+        deleteCategory,
+        reorderCategories,
+        resetCategories,
+        addPlatform,
+        updatePlatform,
+        deletePlatform,
+        resetPlatforms,
+        addBudget,
+        updateBudget,
+        deleteBudget,
+        addSubscription,
+        updateSubscription,
+        deleteSubscription,
+        setTheme,
+        setThemeColor,
+        setUIStyle,
+        setLanguage,
+        setAvatar,
+        setSetupCompleted,
+        setBookName,
+        setCurrencies,
+        addCurrency,
+        removeCurrency,
+        setPrimaryCurrency,
+        refreshRates,
+      }}
+    >
       {children}
     </AppContext.Provider>
   );
