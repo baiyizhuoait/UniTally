@@ -18,6 +18,9 @@ const USER_DATA_KEYS = {
   AVATAR: 'avatar',
   SETUP_COMPLETED: 'setup_completed',
   BOOK_NAME: 'book_name',
+  BUDGETS: 'budgets',
+  SUBSCRIPTIONS: 'subscriptions',
+  DELETED_DEFAULT_CATEGORIES: 'deleted_default_categories',
 } as const;
 
 function getUserDataKey(userId: string, key: string): string {
